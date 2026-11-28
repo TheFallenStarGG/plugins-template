@@ -9,56 +9,42 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.ViewParent
 import android.view.Window
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.RelativeLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.recyclerview.widget.RecyclerView
 import com.aliucord.Utils
 import com.aliucord.annotations.AliucordPlugin
 import com.aliucord.api.CommandsAPI
 import com.aliucord.entities.Plugin
 import com.aliucord.patcher.Hook
-import com.aliucord.patcher.after
 import com.discord.api.commands.ApplicationCommandType
-import com.discord.widgets.chat.list.adapter.WidgetChatListAdapterItemMessage
-import com.discord.widgets.chat.list.entries.ChatListEntry
-import com.discord.widgets.chat.list.entries.MessageEntry
 import org.json.JSONArray
+import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.util.WeakHashMap
 
 @AliucordPlugin
 class TranslateButtons : Plugin() {
 
-    private class Entry(val text: String, val src: String)
-
-    private val cache = HashMap<Long, Entry>()
-    private val showing = HashSet<Long>()
-    private val busy = HashSet<Long>()
-    private val anchorKind = WeakHashMap<View, Int>()
     private val seenFrags = LinkedHashSet<String>()
-    private var chatRef: WeakReference<RecyclerView>? = null
     private var inputRoot: WeakReference<View>? = null
     private var emojiRef: WeakReference<View>? = null
     private var btnRef: WeakReference<View>? = null
-    private var lastRow: WeakReference<View>? = null
     private var emojiWidth = 0
     private var lastSetup = "never ran"
     private val ui = Handler(Looper.getMainLooper())
+
+    private var msToken = ""
+    private var msTokenAt = 0L
 
     private val cIcon = 0xFFB5BAC1.toInt()
     private val cBlurple = 0xFF5865F2.toInt()
@@ -75,8 +61,8 @@ class TranslateButtons : Plugin() {
 
     // ---------- settings ----------
     private fun inputLang(): String = settings.getString("inputLang", "de")
-    private fun msgLang(): String = settings.getString("msgLang", "en")
     private fun hideEmoji(): Boolean = settings.getString("hideEmoji", "1") == "1"
+    private fun engine(): String = settings.getString("engine", "microsoft")
 
     private fun resolveLang(input: String): String? {
         val s = input.trim().lowercase()
@@ -124,15 +110,6 @@ class TranslateButtons : Plugin() {
         }
     }
 
-    private fun hasClass(o: Any, simple: String): Boolean {
-        var c: Class<*>? = o.javaClass
-        while (c != null) {
-            if (c.name.endsWith(simple)) return true
-            c = c.superclass
-        }
-        return false
-    }
-
     private fun copyParams(lp: ViewGroup.LayoutParams?): ViewGroup.LayoutParams? {
         if (lp == null) return null
         return try {
@@ -153,7 +130,7 @@ class TranslateButtons : Plugin() {
         return if (id != 0) root.findViewById(id) else null
     }
 
-    // ---------- translation (same Google endpoint the old plugin used) ----------
+    // ---------- translation: Google (fallback) ----------
     private fun translateChunk(text: String, to: String): Array<String> {
         val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=" +
             URLEncoder.encode(to, "UTF-8") + "&dt=t&q=" + URLEncoder.encode(text, "UTF-8")
@@ -201,6 +178,68 @@ class TranslateButtons : Plugin() {
             src = r[1]
         }
         return arrayOf(out.toString().trimEnd('\n'), src)
+    }
+
+    // ---------- translation: Microsoft (used for what you type and send) ----------
+    private fun msCode(c: String): String = when (c) {
+        "zh-CN" -> "zh-Hans"
+        "zh-TW" -> "zh-Hant"
+        else -> c
+    }
+
+    private fun msAuth(force: Boolean): String {
+        val now = System.currentTimeMillis()
+        if (!force && msToken.isNotEmpty() && now - msTokenAt < 8 * 60 * 1000L) return msToken
+        val conn = URL("https://edge.microsoft.com/translate/auth").openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 10000
+            conn.readTimeout = 10000
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            val code = conn.responseCode
+            if (code != 200) throw IllegalStateException("Microsoft auth failed (HTTP $code).")
+            val t = conn.inputStream.bufferedReader().use { it.readText() }.trim()
+            if (t.isEmpty()) throw IllegalStateException("Microsoft auth returned nothing.")
+            msToken = t
+            msTokenAt = now
+            return t
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun msTranslate(text: String, to: String, firstTry: Boolean = true): String {
+        val token = msAuth(!firstTry)
+        val url = "https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to=" +
+            URLEncoder.encode(msCode(to), "UTF-8")
+        val body = JSONArray()
+        val item = JSONObject()
+        item.put("Text", text)
+        body.put(item)
+
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 10000
+            conn.readTimeout = 15000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            if (code == 401 && firstTry) return msTranslate(text, to, false)
+            if (code == 429) throw IllegalStateException("Microsoft rate limit reached.")
+            if (code != 200) throw IllegalStateException("Microsoft translate failed (HTTP $code).")
+            val resp = conn.inputStream.bufferedReader().use { it.readText() }
+            val arr = JSONArray(resp)
+            val tr = arr.getJSONObject(0).getJSONArray("translations")
+            val out = tr.getJSONObject(0).getString("text")
+            if (out.isBlank()) throw IllegalStateException("Microsoft returned an empty translation.")
+            return out
+        } finally {
+            conn.disconnect()
+        }
     }
 
     // ---------- dark info box ----------
@@ -259,225 +298,6 @@ class TranslateButtons : Plugin() {
         )
     }
 
-    // ---------- refresh one message instantly ----------
-    private fun trackChat(root: View) {
-        val cur = chatRef?.get()
-        if (cur != null && cur.isAttachedToWindow) return
-        root.post {
-            var p: ViewParent? = root.parent
-            while (p != null && p !is RecyclerView) p = p.parent
-            if (p is RecyclerView) chatRef = WeakReference(p)
-        }
-    }
-
-    private fun refreshMessage(mid: Long) {
-        ui.post {
-            try {
-                val rv = chatRef?.get() ?: return@post
-                val adapter = rv.adapter ?: return@post
-                val list = call(adapter, "getInternalData") as? List<*>
-                var idx = -1
-                if (list != null) {
-                    for (i in list.indices) {
-                        val e = list[i]
-                        if (e is MessageEntry && e.message.id == mid) {
-                            idx = i
-                            break
-                        }
-                    }
-                }
-                if (idx >= 0) adapter.notifyItemChanged(idx) else adapter.notifyDataSetChanged()
-            } catch (e: Throwable) {
-                Log.e("TranslateButtons", "refresh failed", e)
-            }
-        }
-    }
-
-    // ---------- translate / toggle a message ----------
-    private fun runTranslate(ctx: Context, mid: Long, src: String) {
-        val cached = cache[mid]
-        if (cached != null) {
-            if (!showing.remove(mid)) showing.add(mid)
-            refreshMessage(mid)
-            return
-        }
-        if (src.isBlank()) return
-        if (!busy.add(mid)) return
-        val target = msgLang()
-        Thread {
-            try {
-                val r = translateLong(src, target)
-                ui.post {
-                    busy.remove(mid)
-                    if (r[1] == target || r[0].trim() == src.trim()) {
-                        toast(ctx, "Already in ${langName(target)}")
-                    } else {
-                        cache[mid] = Entry(r[0], r[1])
-                        showing.add(mid)
-                        refreshMessage(mid)
-                    }
-                }
-            } catch (e: Throwable) {
-                ui.post {
-                    busy.remove(mid)
-                    toast(ctx, e.message ?: "Translation failed")
-                }
-            }
-        }.start()
-    }
-
-    // ---------- the button on each message ----------
-    private fun buildParams(
-        group: ViewGroup, anchor: View?, size: Int, endMargin: Int, center: Boolean
-    ): ViewGroup.LayoutParams? {
-        try {
-            val direct = anchor != null && anchor.parent === group && anchor.id != View.NO_ID
-            if (hasClass(group, "ConstraintLayout")) {
-                val cls = Class.forName("androidx.constraintlayout.widget.ConstraintLayout\$LayoutParams")
-                val lp = cls.getConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-                    .newInstance(size, size) as ViewGroup.MarginLayoutParams
-                cls.getField("endToEnd").setInt(lp, 0)
-                if (direct && anchor != null) {
-                    cls.getField("topToTop").setInt(lp, anchor.id)
-                    if (center) cls.getField("bottomToBottom").setInt(lp, anchor.id)
-                } else {
-                    cls.getField("topToTop").setInt(lp, 0)
-                    lp.topMargin = dp(group.context, 4)
-                }
-                lp.marginEnd = endMargin
-                return lp
-            }
-            if (group is FrameLayout) {
-                val lp = FrameLayout.LayoutParams(size, size, Gravity.TOP or Gravity.END)
-                lp.topMargin = dp(group.context, 4)
-                lp.marginEnd = endMargin
-                return lp
-            }
-            if (group is RelativeLayout) {
-                val lp = RelativeLayout.LayoutParams(size, size)
-                lp.addRule(RelativeLayout.ALIGN_PARENT_TOP)
-                lp.addRule(RelativeLayout.ALIGN_PARENT_END)
-                lp.topMargin = dp(group.context, 4)
-                lp.marginEnd = endMargin
-                return lp
-            }
-        } catch (e: Throwable) {
-            Log.e("TranslateButtons", "button params failed", e)
-        }
-        return null
-    }
-
-    private fun addRowButton(group: ViewGroup, anchor: View?, center: Boolean): ImageView? {
-        val ctx = group.context
-        val iconId = Utils.getResId("ic_locale_24dp", "drawable")
-        if (iconId == 0) return null
-        val btn = ImageView(ctx)
-        btn.tag = "tb_btn"
-        btn.setImageDrawable(ctx.getDrawable(iconId)?.mutate())
-        btn.scaleType = ImageView.ScaleType.FIT_CENTER
-        val pad = dp(ctx, 5)
-        btn.setPadding(pad, pad, pad, pad)
-        btn.contentDescription = "Translate"
-        val lp = buildParams(group, anchor, dp(ctx, 28), dp(ctx, 34), center) ?: return null
-        btn.layoutParams = lp
-        group.addView(btn)
-        return btn
-    }
-
-    private fun applyRow(root: View, entry: MessageEntry) {
-        val mid = entry.message.id
-        lastRow = WeakReference(root)
-        val content = root.findViewById<TextView>(Utils.getResId("chat_list_adapter_item_text", "id"))
-        val e = cache[mid]
-        if (content != null && e != null && showing.contains(mid)) content.text = e.text
-
-        val group = root as? ViewGroup
-        var old = root.findViewWithTag<View>("tb_btn")
-        val nameTv = root.findViewById<View>(Utils.getResId("chat_list_adapter_item_text_name", "id"))
-        val header = nameTv != null && nameTv.visibility == View.VISIBLE
-        val kind = if (header) 0 else 1
-        val hasText = content != null && content.visibility == View.VISIBLE && content.text.isNotEmpty()
-
-        if (group == null || !hasText) {
-            if (old != null) (old.parent as? ViewGroup)?.removeView(old)
-            return
-        }
-        if (old != null && anchorKind[old] != kind) {
-            (old.parent as? ViewGroup)?.removeView(old)
-            old = null
-        }
-        var made = old as? ImageView
-        if (made == null) {
-            made = addRowButton(group, if (header) nameTv else content, header) ?: return
-            anchorKind[made] = kind
-        }
-        val button: ImageView = made
-        button.setColorFilter(if (showing.contains(mid)) cBlurple else cIcon)
-        val c = content
-        button.setOnClickListener { runTranslate(button.context, mid, c?.text?.toString() ?: "") }
-    }
-
-    // ---------- long-press menu item (backup way to translate) ----------
-    private fun addMenuItem(layout: LinearLayout, label: String, onClick: () -> Unit) {
-        val ctx = layout.context
-        val wanted = listOf("edit", "reply", "forward", "copy text", "pin", "mark unread")
-        var tpl: TextView? = null
-        var idx = -1
-        for (i in 0 until layout.childCount) {
-            val c = layout.getChildAt(i)
-            if (c !is TextView) continue
-            val s = c.text.toString().trim().lowercase()
-            if (s == "copy text") {
-                tpl = c
-                idx = i
-            } else if (tpl == null && s in wanted) {
-                tpl = c
-                idx = i
-            }
-        }
-        val item = TextView(ctx)
-        item.tag = "tb_menu"
-        item.text = label
-        val iconId = Utils.getResId("ic_locale_24dp", "drawable")
-        val icon = if (iconId != 0) ctx.getDrawable(iconId)?.mutate() else null
-        val t = tpl
-        var insertAt = layout.childCount
-        if (t != null) {
-            val lp = copyParams(t.layoutParams)
-            if (lp != null) item.layoutParams = lp
-            item.setPaddingRelative(t.paddingStart, t.paddingTop, t.paddingEnd, t.paddingBottom)
-            item.setTextSize(TypedValue.COMPLEX_UNIT_PX, t.textSize)
-            item.setTextColor(t.textColors)
-            item.typeface = t.typeface
-            item.gravity = t.gravity
-            item.minHeight = t.minHeight
-            item.compoundDrawablePadding = t.compoundDrawablePadding
-            val bg = t.background?.constantState?.newDrawable()
-            if (bg != null) item.background = bg
-            val src = t.compoundDrawablesRelative[0] ?: t.compoundDrawables[0]
-            if (icon != null) {
-                if (src != null && src.bounds.width() > 0) icon.setBounds(0, 0, src.bounds.width(), src.bounds.height())
-                else icon.setBounds(0, 0, dp(ctx, 24), dp(ctx, 24))
-                val tint = t.compoundDrawableTintList
-                if (tint != null) icon.setTintList(tint) else icon.setTint(cIcon)
-                item.setCompoundDrawablesRelative(icon, null, null, null)
-            }
-            insertAt = if (t.text.toString().trim().lowercase() == "copy text") idx + 1 else idx
-        } else {
-            item.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            item.setTextColor(cText)
-            item.setPadding(dp(ctx, 16), dp(ctx, 14), dp(ctx, 16), dp(ctx, 14))
-            item.compoundDrawablePadding = dp(ctx, 16)
-            if (icon != null) {
-                icon.setBounds(0, 0, dp(ctx, 24), dp(ctx, 24))
-                icon.setTint(cIcon)
-                item.setCompoundDrawablesRelative(icon, null, null, null)
-            }
-        }
-        item.setOnClickListener { onClick() }
-        layout.addView(item, insertAt)
-    }
-
     // ---------- the text-bar button ----------
     private fun findEmoji(root: View): View? {
         var byIdMatch: View? = null
@@ -511,11 +331,24 @@ class TranslateButtons : Plugin() {
             return
         }
         val target = inputLang()
+        val useMs = engine() != "google"
         Thread {
             try {
-                val r = translateLong(text, target)
+                var out: String
+                if (useMs) {
+                    try {
+                        out = msTranslate(text, target)
+                    } catch (e: Throwable) {
+                        Log.e("TranslateButtons", "microsoft failed, using google", e)
+                        out = translateLong(text, target)[0]
+                        ui.post { toast(ctx, "Microsoft failed, used Google (may reword)") }
+                    }
+                } else {
+                    out = translateLong(text, target)[0]
+                }
+                val result = out
                 ui.post {
-                    input.setText(r[0])
+                    input.setText(result)
                     input.setSelection(input.text.length)
                 }
             } catch (e: Throwable) {
@@ -611,11 +444,10 @@ class TranslateButtons : Plugin() {
 
     private fun buildDump(): String {
         val sb = StringBuilder()
-        val row = lastRow?.get()
-        sb.append("Message row root: ").append(row?.javaClass?.name ?: "none yet").append('\n')
         sb.append("Emoji button found: ").append(emojiRef?.get() != null).append('\n')
         sb.append("Translate button attached: ").append(btnRef?.get()?.isAttachedToWindow == true).append('\n')
         sb.append("Setup status: ").append(lastSetup).append('\n')
+        sb.append("Text-bar engine: ").append(engine()).append('\n')
         sb.append("Fragments seen: ").append(seenFrags.joinToString(", ")).append("\n\n")
         val d = decor()
         val live = if (d != null) byId(d, "chat_input_container") else null
@@ -625,60 +457,6 @@ class TranslateButtons : Plugin() {
     }
 
     // ---------- hooks ----------
-    private fun hookRows() {
-        patcher.after<WidgetChatListAdapterItemMessage>(
-            "onConfigure", Int::class.java, ChatListEntry::class.java
-        ) { param ->
-            try {
-                val entry = param.args[1] as? MessageEntry ?: return@after
-                val root = (param.thisObject as RecyclerView.ViewHolder).itemView
-                trackChat(root)
-                applyRow(root, entry)
-            } catch (e: Throwable) {
-                Log.e("TranslateButtons", "row hook failed", e)
-            }
-        }
-    }
-
-    private fun hookText() {
-        val m = WidgetChatListAdapterItemMessage::class.java.declaredMethods
-            .firstOrNull { it.name == "processMessageText" } ?: return
-        patcher.patch(m, Hook { param ->
-            try {
-                val tv = param.args.firstOrNull { it is TextView } as? TextView ?: return@Hook
-                val entry = param.args.firstOrNull { it is MessageEntry } as? MessageEntry ?: return@Hook
-                val id = entry.message.id
-                val e = cache[id]
-                if (e != null && showing.contains(id)) tv.text = e.text
-            } catch (e: Throwable) {
-                Log.e("TranslateButtons", "text hook failed", e)
-            }
-        })
-    }
-
-    private fun hookMenu() {
-        val cls = Class.forName("com.discord.widgets.chat.list.actions.WidgetChatListActions")
-        val m = cls.declaredMethods.first { it.name == "configureUI" }
-        patcher.patch(m, Hook { param ->
-            try {
-                val view = call(param.thisObject, "getView") as? ViewGroup ?: return@Hook
-                val layout = view.getChildAt(0) as? LinearLayout ?: return@Hook
-                if (layout.findViewWithTag<View>("tb_menu") != null) return@Hook
-                val msg = call(param.args[0], "getMessage") ?: return@Hook
-                val mid = call(msg, "getId") as? Long ?: return@Hook
-                val raw = (call(msg, "getContent") as? String) ?: ""
-                if (raw.isBlank()) return@Hook
-                val label = if (showing.contains(mid)) "Show original" else "Translate to ${langName(msgLang())}"
-                addMenuItem(layout, label) {
-                    call(param.thisObject, "dismiss")
-                    runTranslate(layout.context, mid, raw)
-                }
-            } catch (e: Throwable) {
-                Log.e("TranslateButtons", "menu hook failed", e)
-            }
-        })
-    }
-
     private fun hookInput() {
         val m = Class.forName("androidx.fragment.app.Fragment").getDeclaredMethod("onResume")
         patcher.patch(m, Hook { param ->
@@ -711,18 +489,15 @@ class TranslateButtons : Plugin() {
         }
 
         commands.registerCommand(
-            "tbmsglang", "Set the language the message buttons translate to (default English)",
-            listOf(Utils.createCommandOption(ApplicationCommandType.STRING, "language", "Code or name, e.g. en, spanish", required = true))
+            "tbengine", "Pick the engine the text-bar button uses: microsoft or google",
+            listOf(Utils.createCommandOption(ApplicationCommandType.STRING, "engine", "microsoft or google", required = true))
         ) { ctx ->
-            val code = resolveLang(ctx.getRequiredString("language"))
-            if (code == null) {
-                CommandsAPI.CommandResult("Unknown language. Use a code like en, fr, es, ja or a name like spanish.", null, false)
+            val e = ctx.getRequiredString("engine").trim().lowercase()
+            if (e != "microsoft" && e != "google") {
+                CommandsAPI.CommandResult("Use microsoft or google.", null, false)
             } else {
-                settings.setString("msgLang", code)
-                cache.clear()
-                showing.clear()
-                chatRef?.get()?.adapter?.notifyDataSetChanged()
-                CommandsAPI.CommandResult("Message language set to ${langName(code)} ($code).", null, false)
+                settings.setString("engine", e)
+                CommandsAPI.CommandResult("Text-bar engine set to $e.", null, false)
             }
         }
 
@@ -738,7 +513,7 @@ class TranslateButtons : Plugin() {
 
         commands.registerCommand("tbdump", "Debug: dump the chat input layout", emptyList()) { _ ->
             ui.post {
-                val ctx: Context? = inputRoot?.get()?.context ?: chatRef?.get()?.context ?: decor()?.context
+                val ctx: Context? = inputRoot?.get()?.context ?: decor()?.context
                 if (ctx != null) showInfo(ctx, "Chat input layout", buildDump())
             }
             CommandsAPI.CommandResult("Opening dump...", null, false)
@@ -780,9 +555,6 @@ class TranslateButtons : Plugin() {
     override fun start(context: Context) {
         running = true
         ui.post(poller)
-        safe("rows") { hookRows() }
-        safe("text") { hookText() }
-        safe("menu") { hookMenu() }
         safe("input") { hookInput() }
         safe("commands") { registerCommands() }
     }

@@ -65,7 +65,13 @@ class NativeBergamot {
 @AliucordPlugin
 class LiveTranslate : Plugin() {
 
-    private class Job(val mid: Long, val text: String)
+    private class Job(val mid: Long, val text: String, val author: Long) {
+        var lang: String? = null
+        var note: String = ""
+        var retried = false
+    }
+    // lang = "en" for English, null when we can't tell
+    private class Det(val lang: String?, val note: String)
     private class Local(val model: String, val lex: String, val vocabs: List<String>)
     private class Pick(val files: List<JSONObject>, val totalSize: Long, val version: String)
 
@@ -93,6 +99,11 @@ class LiveTranslate : Plugin() {
     private val logLines = ArrayDeque<String>()
     private val failedUntil = HashMap<String, Long>()
     private val supportedCache = HashMap<String, Boolean>()
+    private val ready = ArrayList<Job>()
+    private val retry = ArrayList<Job>()
+    // remembers the last clearly foreign language each person wrote in (author id -> language, time)
+    private val authorLang = LruCache<Long, Pair<String, Long>>(200)
+    private val priorWindowMs = 30L * 60L * 1000L
 
     private var native: NativeBergamot? = null
     private var libReady = false
@@ -114,6 +125,7 @@ class LiveTranslate : Plugin() {
     private fun enabled() = settings.getString("enabled", "1") == "1"
     private fun labelOn() = settings.getString("label", "1") == "1"
     private fun cleanOn() = settings.getString("clean", "1") == "1"
+    private fun ownOn() = settings.getString("own", "0") == "1"
     private fun beam(): Int = settings.getString("beam", "2").toIntOrNull()?.coerceIn(1, 4) ?: 2
 
     private fun dp(ctx: Context, v: Int) = (v * ctx.resources.displayMetrics.density).toInt()
@@ -609,26 +621,155 @@ class LiveTranslate : Plugin() {
         }
     }
 
-    private fun detect(ctx: Context, text: String): String? {
-        val cleaned = cleanForDetect(text)
-        var letters = 0
-        var cjk = false
-        for (c in cleaned) {
+    // word lists: very common words per language. They cost no RAM and catch short casual lines
+    // that Android's detector is unsure about.
+    private fun wset(s: String): Set<String> = s.split(" ").filter { it.isNotEmpty() }.toSet()
+
+    private val wordLists: Map<String, Set<String>> by lazy {
+        mapOf(
+            "en" to wset("the you your yours are were been im ive ill dont doesnt didnt cant couldnt wont wouldnt isnt arent wasnt thats whats what why how when where who this that these those and but with from about just not yes yeah yep nah hey hello thanks thank please pls thx gonna wanna gotta got get have has had does did could should would my we they them he she him his her its our their there here now too very really like know think see want need make say going come good bad love hate fuck fucking shit damn stop wait sorry sure maybe still even only any some more most much many two am because over into don doesn didn isn wasn aren weren couldn wouldn shouldn haven hasn hadn bro dude guys man"),
+            "fr" to wset("je tu il elle nous vous ils elles est es suis sont sommes êtes ai as avons avez ont pas ne plus pour dans avec sans sur sous mais ou et donc car que qui quoi quand comment pourquoi oui non bonjour salut merci cest ça ca le la les un une des du au aux ce cet cette ces mon ma mes ton ta tes son sa ses notre votre leur très trop bien mal alors aussi déjà encore toujours jamais rien tout tous toute fait faire veux veut peux peut vais va vas allez fou putain merde mdr ptdr gros pute enculé connard bah ouais nan"),
+            "es" to wset("yo tú tu usted nosotros vosotros ellos ellas eres soy es son está estás estoy están no sí pero porque por para con sin sobre entre cuando como cómo qué que quien quién donde dónde cual hola gracias vale bueno malo muy más menos ya aún todavía siempre nunca nada todo todos todas hacer hace hago quiero quiere puedo puede voy va vas vamos el la los las un una unos unas del al mi mis tus su sus este esta esto estos estas ese esa eso ahora aquí allí también tampoco joder mierda coño hostia vete rompe jajaja"),
+            "de" to wset("ich du er sie es wir ihr bin bist ist sind seid war waren habe hast hat haben nicht kein keine nein ja doch aber oder und denn weil dass wenn wann wie warum wieso was wer wo wohin der die das den dem des ein eine einen einem einer mein dein sein unser euer mit ohne für gegen auf aus bei nach von zu zum zur über unter vor sehr auch noch schon nur immer nie nichts alles gut schlecht danke bitte hallo tschüss kleiner kleine dich mich mir dir uns euch scheiße scheisse verdammt"),
+            "it" to wset("io tu lui lei noi voi loro sono sei è siamo siete ho hai ha abbiamo hanno non si sì ma perché perche però o e quindi che chi cosa quando come dove il lo la i gli le un uno una dei delle del della di da in con su per tra fra mio tuo suo molto più meno già ancora sempre mai niente tutto tutti fare faccio voglio vuoi può vado va grazie ciao buongiorno cazzo merda"),
+            "pt" to wset("eu você vocês ele ela nós eles elas sou és é são estou está estão não sim mas porque por para com sem sobre entre quando como que quem onde o a os as um uma uns umas do da dos das no na nos nas meu minha teu tua seu sua muito mais menos já ainda sempre nunca nada tudo todos fazer faço quero quer posso pode vou vai olá obrigado obrigada tá caralho merda"),
+            "nl" to wset("ik jij je hij zij ze wij we jullie ben bent zijn was waren heb hebt heeft hebben niet geen nee ja maar of en want omdat dat dan als wanneer hoe waarom wat wie waar de het een van met zonder voor tegen op uit bij naar over onder zeer ook nog al alleen altijd nooit niets alles goed slecht dank bedankt alsjeblieft hallo doei"),
+            "pl" to wset("ja ty on ona my wy oni jestem jesteś jest jesteśmy są byłem byłam był była nie tak ale bo ponieważ albo czy że gdy kiedy jak dlaczego co kto gdzie to ten ta te mój twój jego jej nasz z bez dla przeciw na do od przez po bardzo też jeszcze już tylko zawsze nigdy nic wszystko dobrze źle dziękuję proszę cześć"),
+            "tr" to wset("ben sen biz siz onlar bir bu şu ve ama çünkü veya ile için gibi değil evet hayır var yok çok daha en ne neden nasıl kim nerede benim senin onun bizim sizin bunu şunu tamam merhaba teşekkürler lütfen"),
+            "sv" to wset("jag du han hon vi ni de är var har hade inte ingen nej ja men eller och för att om när hur varför vad vem den det en ett av med utan på från till över under mycket också ännu redan bara alltid aldrig inget allt bra dålig tack snälla hej"),
+            "da" to wset("jeg du han hun vi de er var har havde ikke ingen nej ja men eller og fordi at hvis når hvordan hvorfor hvad hvem hvor den det en et af med uden på fra til over under meget også stadig allerede bare altid aldrig intet alt god dårlig tak hej"),
+            "nb" to wset("jeg du han hun vi dere de er var har hadde ikke ingen nei ja men eller og fordi at hvis når hvordan hvorfor hva hvem hvor den det en et av med uten på fra til over under veldig også fortsatt allerede bare alltid aldri ingenting alt bra dårlig takk hei"),
+            "id" to wset("saya aku kamu anda dia kami kita mereka adalah ini itu dan atau tetapi karena jika ketika bagaimana mengapa apa siapa dimana yang di ke dari dengan untuk pada tidak bukan ya sudah belum sangat juga masih hanya selalu ada semua baik buruk terima kasih tolong halo selamat"),
+            "ro" to wset("eu tu el ea noi voi ei ele sunt ești este suntem sunteți am ai are avem aveți nu da dar pentru sau și că dacă când cum de ce cine unde acesta aceasta cu fără pe din la mai foarte tot toate bine rău mulțumesc salut"),
+            "cs" to wset("já ty on ona my vy oni jsem jsi je jsme jste jsou ne ano ale protože nebo že když jak proč co kdo kde ten ta to tento bez pro na do od přes po velmi také ještě už jen vždy nikdy nic všechno dobře špatně děkuji prosím ahoj"),
+            "ru" to wset("я ты он она мы вы они это что как почему где когда кто не да нет но или и потому если там тут очень уже еще только всегда никогда ничего все хорошо плохо спасибо пожалуйста привет пока"),
+            "uk" to wset("я ти він вона ми ви вони це що як чому де коли хто не так ні але або і тому якщо там тут дуже вже ще тільки завжди ніколи нічого все добре погано дякую будь ласка привіт")
+        )
+    }
+
+    private val scriptLang: Map<Character.UnicodeScript, String> by lazy {
+        mapOf(
+            Character.UnicodeScript.GREEK to "el",
+            Character.UnicodeScript.HEBREW to "he",
+            Character.UnicodeScript.THAI to "th",
+            Character.UnicodeScript.BENGALI to "bn",
+            Character.UnicodeScript.TAMIL to "ta",
+            Character.UnicodeScript.TELUGU to "te",
+            Character.UnicodeScript.KANNADA to "kn",
+            Character.UnicodeScript.MALAYALAM to "ml",
+            Character.UnicodeScript.GUJARATI to "gu"
+        )
+    }
+
+    private fun tokens(s: String): List<String> {
+        val out = ArrayList<String>()
+        val sb = StringBuilder()
+        for (c in s) {
             if (c.isLetter()) {
-                letters++
-                val sc = Character.UnicodeScript.of(c.code)
-                if (sc == Character.UnicodeScript.HAN || sc == Character.UnicodeScript.HIRAGANA ||
-                    sc == Character.UnicodeScript.KATAKANA || sc == Character.UnicodeScript.HANGUL
-                ) cjk = true
+                sb.append(c.lowercaseChar())
+            } else if (sb.isNotEmpty()) {
+                out.add(sb.toString())
+                sb.setLength(0)
             }
         }
-        if (letters < (if (cjk) 2 else 8)) return null
-        val tcm = ctx.getSystemService(TextClassificationManager::class.java) ?: return null
-        val r = tcm.textClassifier.detectLanguage(TextLanguage.Request.Builder(cleaned).build())
-        if (r.localeHypothesisCount == 0) return null
-        val loc = r.getLocale(0)
-        if (r.getConfidenceScore(loc) < 0.75f) return null
-        return mapLang(loc.toLanguageTag())
+        if (sb.isNotEmpty()) out.add(sb.toString())
+        return out
+    }
+
+    // Android's built-in detector: its top 3 guesses with confidence
+    private fun tcGuesses(ctx: Context, cleaned: String): Map<String, Float> {
+        val tc = HashMap<String, Float>()
+        try {
+            val tcm = ctx.getSystemService(TextClassificationManager::class.java) ?: return tc
+            val r = tcm.textClassifier.detectLanguage(TextLanguage.Request.Builder(cleaned).build())
+            for (i in 0 until minOf(r.localeHypothesisCount, 3)) {
+                val loc = r.getLocale(i)
+                tc[mapLang(loc.toLanguageTag())] = r.getConfidenceScore(loc)
+            }
+        } catch (e: Throwable) {
+        }
+        return tc
+    }
+
+    // decides what language a message is in. Works on very short casual lines too:
+    // unique scripts decide on their own, everything else combines word lists,
+    // Android's detector and what this person wrote in recently.
+    private fun analyze(ctx: Context, text: String, author: Long): Det {
+        val cleaned = cleanForDetect(text)
+        var letters = 0
+        val scripts = HashMap<Character.UnicodeScript, Int>()
+        for (c in cleaned) {
+            if (!c.isLetter()) continue
+            letters++
+            val sc = Character.UnicodeScript.of(c.code)
+            scripts[sc] = (scripts[sc] ?: 0) + 1
+        }
+        if (letters < 2) return Det(null, "too short")
+
+        var top = Character.UnicodeScript.COMMON
+        var topN = 0
+        for ((k, v) in scripts) {
+            if (v > topN) {
+                top = k
+                topN = v
+            }
+        }
+        val kana = (scripts[Character.UnicodeScript.HIRAGANA] ?: 0) + (scripts[Character.UnicodeScript.KATAKANA] ?: 0)
+        if (kana > 0) return Det("ja", "kana")
+        if ((scripts[Character.UnicodeScript.HANGUL] ?: 0) * 2 >= letters) return Det("ko", "hangul")
+        if ((scripts[Character.UnicodeScript.HAN] ?: 0) * 2 >= letters) {
+            val zh = tcGuesses(ctx, cleaned).keys.firstOrNull { it.startsWith("zh") }
+            return Det(zh ?: "zh-Hans", "han script")
+        }
+        val single = scriptLang[top]
+        if (single != null && topN * 2 >= letters) return Det(single, "script")
+
+        // Latin, Cyrillic, Arabic and so on: words + Android's guesses + this person's recent language
+        val wordScore = HashMap<String, Int>()
+        for (t in tokens(cleaned)) {
+            if (t.length < 2) continue
+            for ((lang, set) in wordLists) {
+                if (set.contains(t)) wordScore[lang] = (wordScore[lang] ?: 0) + 1
+            }
+        }
+        val tc = tcGuesses(ctx, cleaned)
+        val now = System.currentTimeMillis()
+        val p = authorLang[author]
+        val prior: String? = if (p != null && now - p.second < priorWindowMs) p.first else null
+
+        val enWords = wordScore["en"] ?: 0
+        val enConf = tc["en"] ?: 0f
+        val enEvidence = enWords * 0.35f + enConf
+
+        val cands = HashSet<String>()
+        cands.addAll(wordScore.keys)
+        cands.addAll(tc.keys)
+        cands.remove("en")
+        var bestLang: String? = null
+        var bestTotal = 0f
+        var bestW = 0
+        var bestC = 0f
+        for (l in cands) {
+            val w = wordScore[l] ?: 0
+            val c = tc[l] ?: 0f
+            val total = w * 0.35f + c + (if (prior == l) 0.3f else 0f)
+            if (total > bestTotal) {
+                bestTotal = total
+                bestLang = l
+                bestW = w
+                bestC = c
+            }
+        }
+        val detail = "words ${wordScore.entries.sortedByDescending { it.value }.take(3).joinToString(",") { it.key + "=" + it.value }}" +
+            ", android ${tc.entries.joinToString(",") { it.key + "=" + "%.2f".format(it.value) }}" +
+            (if (prior != null) ", recent $prior" else "")
+        val lang = bestLang ?: return if (enEvidence > 0f) Det("en", "english: $detail") else Det(null, "no evidence: $detail")
+        if (enEvidence >= bestTotal) return Det("en", "english: $detail")
+        val isPrior = prior == lang
+        val ok = bestW >= 2 || bestC >= 0.6f || (bestW >= 1 && bestC >= 0.2f) || (isPrior && (bestW >= 1 || bestC >= 0.1f))
+        if (!ok) return Det(null, "unsure: $detail")
+        if (bestW >= 2 || bestC >= 0.75f) authorLang.put(author, Pair(lang, now))
+        return Det(lang, detail)
     }
 
     // ---------- cleaning text before the model sees it ----------
@@ -680,39 +821,92 @@ class LiveTranslate : Plugin() {
         return out
     }
 
-    // ---------- queue (newest message first, max 12 waiting) ----------
-    private fun enqueue(mid: Long, text: String) {
+    // ---------- queue: detect first (cheap), then translate (prefers the model already loaded) ----------
+    private fun done(mid: Long) {
+        synchronized(pending) { pending.remove(mid) }
+    }
+
+    private fun enqueue(mid: Long, text: String, author: Long) {
         synchronized(pending) {
             if (!pending.add(mid)) return
         }
         synchronized(queue) {
-            queue.addLast(Job(mid, text))
+            queue.addLast(Job(mid, text, author))
             while (queue.size > 12) {
                 val dropped = queue.removeFirst()
-                synchronized(pending) { pending.remove(dropped.mid) }
+                done(dropped.mid)
             }
         }
         engine.post { pump() }
     }
 
     private fun pump() {
-        val job = synchronized(queue) { queue.removeLastOrNull() } ?: return
-        processJob(job)
+        // 1) work out the language of everything waiting
+        while (true) {
+            val j = synchronized(queue) { queue.removeFirstOrNull() } ?: break
+            detectJob(j)
+        }
+        // 2) nothing to translate: give unsure messages a second look now that
+        //    we know more about who writes what
+        if (ready.isEmpty()) {
+            if (retry.isNotEmpty()) {
+                val again = ArrayList(retry)
+                retry.clear()
+                synchronized(queue) { queue.addAll(again) }
+                engine.post { pump() }
+            }
+            return
+        }
+        // 3) translate one message, preferring the language that is already loaded
+        val loaded = loadedLang
+        val job = ready.lastOrNull { it.lang == loaded } ?: ready.last()
+        ready.remove(job)
+        translateJob(job)
+        engine.post { pump() }
     }
 
-    private fun processJob(job: Job) {
+    private fun detectJob(job: Job) {
         try {
-            val ctx = appCtx ?: return
-            if (skip[job.mid] != null) return
-            val lang = detect(ctx, job.text)
-            if (lang == null || lang == "en") {
-                skip.put(job.mid, true)
+            val ctx = appCtx
+            if (ctx == null || skip[job.mid] != null || cache[job.mid] != null) {
+                done(job.mid)
                 return
             }
-            if (!supported(lang)) {
-                skip.put(job.mid, true)
+            val d = analyze(ctx, job.text, job.author)
+            val lang = d.lang
+            if (lang == null) {
+                if (!job.retried) {
+                    job.retried = true
+                    retry.add(job)
+                } else {
+                    log("skipped ${job.mid}: ${d.note}")
+                    skip.put(job.mid, true)
+                    done(job.mid)
+                }
                 return
             }
+            if (lang == "en" || !supported(lang)) {
+                skip.put(job.mid, true)
+                done(job.mid)
+                return
+            }
+            job.lang = lang
+            job.note = d.note
+            ready.add(job)
+            while (ready.size > 12) {
+                val dropped = ready.removeAt(0)
+                done(dropped.mid)
+            }
+        } catch (e: Throwable) {
+            lastError = "${e.javaClass.simpleName}: ${e.message}"
+            log("detect error: $lastError")
+            done(job.mid)
+        }
+    }
+
+    private fun translateJob(job: Job) {
+        try {
+            val lang = job.lang ?: return
             if (!ensureModel(lang)) return
             val n = native ?: return
             val t0 = SystemClock.elapsedRealtime()
@@ -731,13 +925,13 @@ class LiveTranslate : Plugin() {
             cache.put(job.mid, res)
             labels.put(job.mid, lang)
             scheduleIdle()
-            log("translated ${job.mid} ($lang) in ${SystemClock.elapsedRealtime() - t0} ms")
+            log("translated ${job.mid} ($lang) in ${SystemClock.elapsedRealtime() - t0} ms [${job.note}]")
             refreshMessage(job.mid)
         } catch (e: Throwable) {
             lastError = "${e.javaClass.simpleName}: ${e.message}"
             log("job error: $lastError")
         } finally {
-            synchronized(pending) { pending.remove(job.mid) }
+            done(job.mid)
         }
     }
 
@@ -872,13 +1066,14 @@ class LiveTranslate : Plugin() {
         if (!enabled()) return
         if (skip[mid] != null) return
         if (myId == null) myId = call(call(StoreStream.getUsers(), "getMe"), "getId") as? Long
-        if (entry.message.author.id == myId) {
+        val author = entry.message.author.id
+        if (author == myId && !ownOn()) {
             skip.put(mid, true)
             return
         }
         val text = tv.text.toString()
-        if (text.length < 4) return
-        enqueue(mid, text)
+        if (text.length < 2) return
+        enqueue(mid, text, author)
     }
 
     private fun hookRows() {
@@ -1011,7 +1206,7 @@ class LiveTranslate : Plugin() {
     private fun statusText(): String {
         val sb = StringBuilder()
         sb.append("enabled: ").append(enabled()).append(", language tags: ").append(labelOn()).append('\n')
-        sb.append("text cleanup: ").append(cleanOn()).append(", beam size: ").append(beam()).append('\n')
+        sb.append("text cleanup: ").append(cleanOn()).append(", beam size: ").append(beam()).append(", translate own messages: ").append(ownOn()).append('\n')
         sb.append("model size cap: ").append(maxModelBytes / 1048576).append(" MB\n")
         sb.append("64-bit process: ").append(Process.is64Bit()).append('\n')
         sb.append("engine library: ").append(
@@ -1034,8 +1229,10 @@ class LiveTranslate : Plugin() {
             val sb = StringBuilder()
             try {
                 val ctx = appCtx ?: return@post
-                val lang = detect(ctx, text)
-                sb.append("detected language: ").append(lang ?: "unsure/too short").append('\n')
+                val d = analyze(ctx, text, 0L)
+                val lang = d.lang
+                sb.append("detected language: ").append(lang ?: "unsure").append('\n')
+                sb.append("why: ").append(d.note).append('\n')
                 if (lang == null || lang == "en") {
                     sb.append("nothing to translate (English or unsure)\n")
                 } else if (!supported(lang)) {
@@ -1102,6 +1299,18 @@ class LiveTranslate : Plugin() {
         }
 
         commands.registerCommand(
+            "ltown", "Also translate your own messages (on or off)",
+            listOf(Utils.createCommandOption(ApplicationCommandType.BOOLEAN, "enabled", "On or off", required = true))
+        ) { ctx ->
+            val on = ctx.getBoolOrDefault("enabled", false)
+            settings.setString("own", if (on) "1" else "0")
+            CommandsAPI.CommandResult(
+                if (on) "Your own messages will be translated too (applies to messages drawn from now on)."
+                else "Your own messages are left alone.", null, false
+            )
+        }
+
+        commands.registerCommand(
             "ltclean", "Turn text cleanup before translating on or off",
             listOf(Utils.createCommandOption(ApplicationCommandType.BOOLEAN, "enabled", "On or off", required = true))
         ) { ctx ->
@@ -1142,6 +1351,9 @@ class LiveTranslate : Plugin() {
                 failedUntil.clear()
                 synchronized(queue) { queue.clear() }
                 synchronized(pending) { pending.clear() }
+                ready.clear()
+                retry.clear()
+                authorLang.evictAll()
                 cache.evictAll()
                 labels.evictAll()
                 skip.evictAll()

@@ -63,6 +63,8 @@ class ChatEncoder : Plugin() {
     private var lastNote = "nothing sent yet"
     private var lastToolbar = "not tried yet"
     private var lastRandom = ""
+    private var drunkCount = 0.0
+    private var drunkLast = 0L
     private val sent = LinkedHashMap<String, String>()
     private val sentNorm = HashMap<String, String>()
 
@@ -208,6 +210,48 @@ class ChatEncoder : Plugin() {
             val r = dict[w.lowercase()]
             if (r == null) null else matchCase(w, r)
         }
+
+    // replaces whole phrases (case-insensitive, whole words only); put longer phrases first
+    private fun phraseReplace(s: String, pairs: List<Pair<String, String>>): String {
+        val out = StringBuilder()
+        var i = 0
+        while (i < s.length) {
+            var hit = false
+            if (i == 0 || !s[i - 1].isLetter()) {
+                for (p in pairs) {
+                    val from = p.first
+                    val end = i + from.length
+                    if (end <= s.length && s.substring(i, end).equals(from, ignoreCase = true) &&
+                        (end == s.length || !s[end].isLetter())
+                    ) {
+                        out.append(matchCase(s.substring(i, end), p.second))
+                        i = end
+                        hit = true
+                        break
+                    }
+                }
+            }
+            if (!hit) {
+                out.append(s[i])
+                i++
+            }
+        }
+        return out.toString()
+    }
+
+    // sprinkles fillers after commas and sentence ends
+    private fun flavorPunct(t: String, commaFill: List<String>, endFill: List<String>, pc: Double, pe: Double): String {
+        val sb = StringBuilder()
+        for (ch in t) {
+            sb.append(ch)
+            if (ch == ',' && commaFill.isNotEmpty() && rnd.nextDouble() < pc) {
+                sb.append(' ').append(pick(commaFill)).append(',')
+            } else if ((ch == '.' || ch == '!' || ch == '?') && endFill.isNotEmpty() && rnd.nextDouble() < pe) {
+                sb.append(' ').append(pick(endFill))
+            }
+        }
+        return sb.toString()
+    }
 
     // ---------- FANCY FONTS ----------
     private fun mathAlpha(s: String, upper: Int, lower: Int, digit: Int, holes: Map<Char, Int>?): String {
@@ -373,36 +417,360 @@ class ChatEncoder : Plugin() {
         return sb.toString().trimEnd()
     }
 
-    // ---------- SPEAK LIKE ----------
+    // ---------- SPEAK LIKE: Pirate ----------
+    private val piratePhrases: List<Pair<String, String>> by lazy {
+        listOf(
+            "good morning" to "top o' the mornin' t' ye",
+            "good night" to "fair winds an' sleep tight",
+            "how are you" to "how be ye",
+            "what's up" to "what be afoot",
+            "thank you" to "thankee",
+            "oh my god" to "great barnacles",
+            "i don't know" to "I know not",
+            "i love you" to "I be fond o' ye",
+            "going to" to "goin' t'",
+            "let's go" to "weigh anchor",
+            "shut up" to "belay yer chatter",
+            "right now" to "this very instant",
+            "come on" to "heave ho",
+            "oh no" to "blow me down",
+            "for real" to "on me honor",
+            "my friend" to "me hearty",
+            "best friend" to "bosom buddy",
+            "kind of" to "a wee bit",
+            "no way" to "never in a hundred seas",
+            "you are" to "ye be",
+            "you're" to "ye be",
+            "i am" to "I be",
+            "i'm" to "I be",
+            "it's" to "'tis",
+            "what the" to "what in Davy Jones'"
+        ).sortedByDescending { it.first.length }
+    }
+
     private val pirateDict: Map<String, String> by lazy {
         mapOf(
-            "you" to "ye", "your" to "yer", "you're" to "ye be", "my" to "me", "the" to "th'",
-            "is" to "be", "are" to "be", "am" to "be", "hello" to "ahoy", "hi" to "ahoy", "hey" to "ahoy",
-            "friend" to "matey", "friends" to "mateys", "bro" to "matey", "man" to "matey", "dude" to "matey",
-            "yes" to "aye", "yeah" to "aye", "no" to "nay", "stop" to "avast", "money" to "doubloons",
-            "food" to "grub", "drink" to "grog", "very" to "mighty", "girl" to "lass", "boy" to "lad",
-            "wow" to "blimey", "what" to "wot", "for" to "fer", "of" to "o'", "to" to "t'", "with" to "wit'",
-            "and" to "an'", "lol" to "yarr har har", "ship" to "vessel", "gold" to "treasure"
+            "you" to "ye", "your" to "yer", "yours" to "yers", "you'll" to "ye'll", "you've" to "ye've",
+            "my" to "me", "mine" to "me own", "the" to "th'", "is" to "be", "are" to "be", "am" to "be",
+            "was" to "were", "hello" to "ahoy", "hi" to "ahoy", "hey" to "avast", "friend" to "matey",
+            "friends" to "hearties", "bro" to "matey", "dude" to "matey", "man" to "matey", "guys" to "crew",
+            "everyone" to "all hands", "everybody" to "all hands", "yes" to "aye", "yeah" to "aye",
+            "yep" to "aye", "no" to "nay", "nope" to "nay", "stop" to "avast", "money" to "doubloons",
+            "cash" to "doubloons", "rich" to "rollin' in booty", "food" to "grub", "eat" to "feast",
+            "drink" to "guzzle", "beer" to "grog", "water" to "seawater", "very" to "mighty",
+            "really" to "truly", "girl" to "lass", "woman" to "lass", "boy" to "lad", "kid" to "wee one",
+            "kids" to "wee ones", "wow" to "blimey", "what" to "wot", "for" to "fer", "of" to "o'",
+            "to" to "t'", "with" to "wit'", "and" to "an'", "lol" to "yarr har har", "haha" to "har har",
+            "gold" to "treasure", "treasure" to "booty", "stuff" to "booty", "things" to "booty",
+            "home" to "port", "house" to "hideout", "boat" to "vessel", "sea" to "briny deep",
+            "ocean" to "seven seas", "work" to "swab the deck", "job" to "duty", "boss" to "cap'n",
+            "teacher" to "quartermaster", "phone" to "spyglass", "computer" to "contraption",
+            "internet" to "digital seas", "game" to "sport", "sleep" to "hit the hammock", "bed" to "hammock",
+            "tired" to "weary", "hungry" to "famished", "enemy" to "scallywag", "idiot" to "landlubber",
+            "stupid" to "addled", "dumb" to "addled", "fool" to "bilge rat", "bad" to "foul", "good" to "fine",
+            "great" to "grand", "awesome" to "shipshape", "cool" to "shipshape", "nice" to "fine",
+            "beautiful" to "bonny", "pretty" to "bonny", "happy" to "jolly", "sad" to "sorrowful",
+            "angry" to "fierce", "fast" to "swift", "quick" to "swift", "big" to "mighty", "small" to "wee",
+            "little" to "wee", "goodbye" to "fare thee well", "bye" to "fare thee well", "thanks" to "thankee",
+            "please" to "if ye please", "sorry" to "beggin' yer pardon", "where" to "whar", "there" to "thar",
+            "here" to "'ere", "them" to "'em", "sure" to "aye", "maybe" to "mayhap", "never" to "nary",
+            "always" to "forever", "over" to "o'er", "before" to "afore", "because" to "'cause",
+            "about" to "'bout", "gonna" to "goin' t'", "gotta" to "must", "wanna" to "be wantin' t'",
+            "want" to "be wantin'", "isn't" to "be not", "aren't" to "be not", "don't" to "don't",
+            "car" to "carriage", "school" to "the academy", "mom" to "mother", "dad" to "father"
         )
     }
 
-    private fun pirate(s: String): String =
-        dictReplace(s, pirateDict) + pick(listOf(" Arrr!", " Yarr!", " Shiver me timbers!", " Yo ho ho!"))
+    private fun pirate(s: String): String {
+        var t = phraseReplace(s, piratePhrases)
+        t = dictReplace(t, pirateDict)
+        t = mapWords(t) { w ->
+            if (w.length > 5 && w.lowercase().endsWith("ing")) w.substring(0, w.length - 3) + "in'" else null
+        }
+        t = flavorPunct(
+            t, listOf("arr", "yarr", "aye", "me hearty", "matey"),
+            listOf("Arrr!", "Yarr!", "Har har!", "Aye!", "Savvy?"), 0.45, 0.35
+        )
+        if (rnd.nextInt(2) == 0) t = pick(listOf("Arr, ", "Ahoy! ", "Avast! ", "Yarr! ", "Shiver me timbers! ")) + t
+        if (rnd.nextInt(10) < 7) {
+            t = t.trimEnd() + pick(listOf(" Arrr!", " Yo ho ho!", " Savvy?", " Aye aye!", " Yarr har har!", " Now hoist the colors!"))
+        }
+        return t
+    }
+
+    // ---------- SPEAK LIKE: Shakespeare ----------
+    private val shakePhrases: List<Pair<String, String>> by lazy {
+        listOf(
+            "how are you" to "how fares thee",
+            "what's up" to "what news",
+            "i love you" to "I do love thee",
+            "i don't know" to "I know not",
+            "oh my god" to "by my troth",
+            "what the hell" to "what in the devil's name",
+            "thank you" to "I thank thee",
+            "see you" to "fare thee well",
+            "good night" to "good night, sweet prince",
+            "good morning" to "good morrow",
+            "shut up" to "hold thy tongue",
+            "come on" to "come, come",
+            "let's go" to "let us away",
+            "right now" to "forthwith",
+            "of course" to "certes",
+            "no way" to "nay, never",
+            "i think" to "methinks",
+            "i guess" to "I wot",
+            "i know" to "I wot",
+            "do you" to "dost thou",
+            "are you" to "art thou",
+            "you are" to "thou art",
+            "you're" to "thou art",
+            "what's" to "what is",
+            "it's" to "'tis",
+            "it is" to "'tis",
+            "i'm" to "I am"
+        ).sortedByDescending { it.first.length }
+    }
 
     private val shakeDict: Map<String, String> by lazy {
         mapOf(
-            "you" to "thou", "your" to "thy", "yours" to "thine", "are" to "art", "hello" to "hail",
-            "hi" to "hail", "hey" to "hail", "yes" to "aye", "no" to "nay", "my" to "mine",
-            "do" to "doth", "does" to "doth", "have" to "hast", "has" to "hath", "why" to "wherefore",
-            "where" to "whence", "really" to "verily", "very" to "most", "please" to "prithee",
-            "thanks" to "gramercy", "stop" to "hold", "good" to "gentle", "bad" to "foul",
-            "sorry" to "alas", "wow" to "zounds", "dude" to "good sir", "bro" to "good sir",
-            "friend" to "companion", "lol" to "hark, a jest", "it" to "'t", "okay" to "so be it"
+            "you" to "thou", "your" to "thy", "yours" to "thine", "you'll" to "thou wilt",
+            "you've" to "thou hast", "are" to "art", "were" to "wert", "my" to "mine", "hello" to "hail",
+            "hi" to "hail", "hey" to "hark", "yes" to "aye", "yeah" to "aye", "no" to "nay", "nope" to "nay",
+            "do" to "doth", "does" to "doth", "have" to "hast", "has" to "hath", "had" to "hadst",
+            "will" to "shall", "would" to "wouldst", "could" to "couldst", "should" to "shouldst",
+            "why" to "wherefore", "where" to "whence", "here" to "hither", "there" to "thither",
+            "really" to "verily", "very" to "most", "please" to "prithee", "thanks" to "gramercy",
+            "stop" to "hold", "good" to "gentle", "bad" to "foul", "great" to "most excellent",
+            "awesome" to "most wondrous", "cool" to "most fair", "sorry" to "alas", "wow" to "zounds",
+            "oh" to "O", "dude" to "good sir", "bro" to "good sir", "man" to "good sir",
+            "girl" to "fair maiden", "boy" to "young sir", "friend" to "companion", "friends" to "companions",
+            "guys" to "good people", "everyone" to "all good people", "everybody" to "all good people",
+            "lol" to "hark, a jest", "haha" to "ha ha", "okay" to "so be it", "ok" to "so be it",
+            "maybe" to "perchance", "never" to "ne'er", "ever" to "e'er", "always" to "evermore",
+            "over" to "o'er", "before" to "ere", "soon" to "anon", "because" to "for", "but" to "yet",
+            "like" to "fancy", "hate" to "abhor", "kill" to "slay", "die" to "perish", "dead" to "slain",
+            "death" to "doom", "money" to "coin", "food" to "victuals", "eat" to "dine", "drink" to "quaff",
+            "beer" to "ale", "home" to "hearth", "house" to "abode", "car" to "chariot", "phone" to "raven",
+            "text" to "missive", "message" to "missive", "computer" to "contraption", "internet" to "great aether",
+            "game" to "sport", "sleep" to "slumber", "tired" to "weary", "angry" to "wroth",
+            "sad" to "melancholy", "happy" to "merry", "funny" to "jocund", "stupid" to "foolish",
+            "idiot" to "knave", "jerk" to "scoundrel", "crazy" to "mad", "beautiful" to "fair",
+            "pretty" to "fair", "ugly" to "foul", "big" to "great", "small" to "slight", "fast" to "swift",
+            "mom" to "mother", "dad" to "father", "mate" to "fellow", "goodbye" to "fare thee well",
+            "bye" to "fare thee well", "isn't" to "is not", "aren't" to "are not", "don't" to "do not"
         )
     }
 
-    private fun shakespeare(s: String): String =
-        dictReplace(s, shakeDict) + pick(listOf(", forsooth.", ", good sir.", ", prithee.", ", verily."))
+    private fun shakespeare(s: String): String {
+        var t = phraseReplace(s, shakePhrases)
+        t = dictReplace(t, shakeDict)
+        t = flavorPunct(
+            t, listOf("prithee", "good sir", "forsooth", "marry"),
+            listOf("Forsooth.", "Verily.", "Hark!", "Alas!"), 0.35, 0.2
+        )
+        if (rnd.nextInt(2) == 0) {
+            t = pick(listOf("Hark! ", "Prithee, ", "Good morrow! ", "Marry, ", "Lo, ", "Hear ye, hear ye! ", "O, ")) + t
+        }
+        if (rnd.nextInt(10) < 7) {
+            val core = t.trimEnd().trimEnd('.', '!')
+            t = if (core.endsWith("?")) {
+                core + pick(listOf(" Prithee, answer me.", " Speak, I beg thee!", " Tell me true!"))
+            } else {
+                core + pick(listOf(", good sir.", ", by my troth.", ", forsooth.", ", verily.", ". Exeunt.", ", mine own sweet.", ". Thus have I spoken."))
+            }
+        }
+        return t
+    }
+
+    // ---------- SPEAK LIKE: UwU ----------
+    private val uwuDict: Map<String, String> by lazy {
+        mapOf(
+            "the" to "da", "this" to "dis", "that" to "dat", "what" to "wat", "you" to "yu", "your" to "yur",
+            "have" to "haz", "has" to "haz", "love" to "wuv", "friend" to "fwend", "friends" to "fwends",
+            "please" to "pwease", "sorry" to "sowwy", "very" to "vewy", "really" to "weawwy",
+            "pretty" to "pwetty", "cute" to "cutie", "hello" to "hewwo", "hi" to "hai", "yes" to "yesh",
+            "no" to "nu", "good" to "gud", "mom" to "mommy", "dad" to "daddy", "hug" to "huggu",
+            "cat" to "kitty", "dog" to "doggo", "food" to "nom noms", "eat" to "nom", "sleep" to "sweepy",
+            "tired" to "sweepy", "happy" to "happi", "sad" to "saddo", "thanks" to "tankies", "bye" to "bai bai"
+        )
+    }
+
+    private fun uwu(s: String): String {
+        var t = dictReplace(s, uwuDict)
+        val sb = StringBuilder()
+        var i = 0
+        while (i < t.length) {
+            val c = t[i]
+            if (c == 'r' || c == 'l') {
+                sb.append('w')
+            } else if (c == 'R' || c == 'L') {
+                sb.append('W')
+            } else if ((c == 'n' || c == 'N') && i + 1 < t.length && "aeiouAEIOU".indexOf(t[i + 1]) >= 0) {
+                sb.append(c)
+                sb.append(if (c == 'n') 'y' else 'Y')
+            } else {
+                sb.append(c)
+            }
+            i++
+        }
+        t = sb.toString()
+        t = mapWords(t) { w -> if (w.length >= 3 && rnd.nextInt(5) == 0) "${w[0]}-$w" else null }
+        val sb2 = StringBuilder()
+        for (ch in t) {
+            sb2.append(ch)
+            if (ch == ',' && rnd.nextInt(3) == 0) sb2.append('~')
+            else if (ch == '.' && rnd.nextInt(2) == 0) sb2.append(" uwu")
+            else if (ch == '!' && rnd.nextInt(2) == 0) sb2.append(" >w<")
+            else if (ch == '?' && rnd.nextInt(2) == 0) sb2.append(" OwO?")
+        }
+        var res = sb2.toString().trimEnd() + " " + pick(listOf("UwU", "OwO", ">w<", "^w^", ":3", "nya~", "(´• ω •`)", "(◕ᴗ◕✿)"))
+        if (rnd.nextInt(3) == 0) {
+            res += " " + pick(listOf("*nuzzles*", "*blushes*", "*wags tail*", "*boops snoot*", "*squeaks*", "*tilts head*", "*hides behind paws*"))
+        }
+        return res
+    }
+
+    // ---------- SPEAK LIKE: Doge ----------
+    private fun doge(s: String): String {
+        val low = s.lowercase()
+        val words = ArrayList<String>()
+        mapWords(low) { w ->
+            if (w.length >= 4 && !words.contains(w)) words.add(w)
+            null
+        }
+        java.util.Collections.shuffle(words, rnd)
+        val lead = listOf("such", "much", "so", "very", "many", "how")
+        val lines = ArrayList<String>()
+        for (w in words.take(3)) lines.add(pick(lead) + " " + w)
+        lines.add(pick(listOf("wow", "amaze", "excite", "doge", "plz", "such wow", "wow. much text")))
+        return low.trim() + "\n" + lines.joinToString("\n")
+    }
+
+    // ---------- SPEAK LIKE: Robot ----------
+    private val robotPhrases: List<Pair<String, String>> by lazy {
+        listOf(
+            "i love you" to "this unit exhibits affection subroutine for human",
+            "i don't" to "this unit does not",
+            "i am" to "this unit is",
+            "i'm" to "this unit is",
+            "thank you" to "gratitude.exe",
+            "good morning" to "greetings, new cycle begins",
+            "good night" to "entering low-power period",
+            "how are you" to "query: status of human",
+            "oh my god" to "critical error",
+            "see you" to "terminating conversation"
+        ).sortedByDescending { it.first.length }
+    }
+
+    private val robotDict: Map<String, String> by lazy {
+        mapOf(
+            "i" to "this unit", "me" to "this unit", "my" to "this unit's", "mine" to "this unit's",
+            "you" to "human", "your" to "human's", "we" to "we units", "friend" to "ally", "friends" to "allies",
+            "love" to "exhibit affection subroutine for", "happy" to "optimal", "sad" to "error state",
+            "angry" to "overheating", "yes" to "affirmative", "yeah" to "affirmative", "no" to "negative",
+            "nope" to "negative", "ok" to "acknowledged", "okay" to "acknowledged", "hello" to "greetings",
+            "hi" to "greetings", "hey" to "greetings", "bye" to "terminating conversation",
+            "thanks" to "gratitude.exe", "sorry" to "apology module engaged", "what" to "query:",
+            "why" to "query: reason for", "how" to "query: method of", "food" to "energy source",
+            "eat" to "consume", "sleep" to "enter standby mode", "tired" to "low battery",
+            "hungry" to "low on fuel", "money" to "credits", "game" to "simulation", "dude" to "fellow unit",
+            "bro" to "fellow unit", "funny" to "humor detected", "lol" to "laughter.wav", "haha" to "ha. ha. ha.",
+            "good" to "acceptable", "bad" to "suboptimal", "great" to "optimal", "awesome" to "optimal",
+            "dead" to "deactivated", "die" to "deactivate", "kill" to "terminate", "home" to "docking station",
+            "car" to "wheeled transport unit", "phone" to "communication device", "now" to "at this timestamp",
+            "soon" to "in t-minus few cycles", "today" to "this cycle", "tomorrow" to "next cycle",
+            "night" to "low-power period", "mom" to "maternal unit", "dad" to "paternal unit"
+        )
+    }
+
+    private fun robot(s: String): String {
+        var t = phraseReplace(s, robotPhrases)
+        t = dictReplace(t, robotDict)
+        t = t.uppercase()
+        t = flavorPunct(t, listOf("BZZT", "BEEP"), listOf("BEEP.", "BOOP.", "PROCESSING.", "BZZT."), 0.3, 0.4)
+        t = mapWords(t) { w -> if (w.length > 3 && rnd.nextInt(20) == 0) "$w-$w" else null }
+        var res = t.trim()
+        if (rnd.nextInt(10) < 7) res = pick(listOf("TRANSMISSION INITIATED:", "BEEP BOOP.", "PROCESSING...", "INCOMING MESSAGE:", "SYSTEM ONLINE.")) + " " + res
+        if (rnd.nextInt(10) < 8) res += pick(listOf(" END OF TRANSMISSION.", " BEEP BOOP.", " AWAITING RESPONSE.", " SHUTTING DOWN.", " ERROR 404: EMOTIONS NOT FOUND."))
+        return res
+    }
+
+    // ---------- SPEAK LIKE: Caveman ----------
+    private val cavePhrases: List<Pair<String, String>> by lazy {
+        listOf(
+            "thank you" to "good, me happy",
+            "i love you" to "me like you very much",
+            "i don't know" to "me no know",
+            "i don't" to "me no",
+            "i'm" to "me",
+            "i am" to "me",
+            "you're" to "you",
+            "you are" to "you",
+            "what's up" to "what happen"
+        ).sortedByDescending { it.first.length }
+    }
+
+    private val caveDict: Map<String, String> by lazy {
+        mapOf(
+            "i" to "me", "my" to "me's", "mine" to "me's", "we" to "us", "your" to "you's",
+            "hello" to "ugh", "hi" to "ugh", "hey" to "ugh", "yes" to "yes. ugh", "no" to "no no",
+            "food" to "meat", "hungry" to "belly empty", "money" to "shiny rocks", "gold" to "shiny rock",
+            "friend" to "tribe-mate", "friends" to "tribe", "phone" to "talking rock", "computer" to "magic rock",
+            "car" to "fast rock-wheel", "house" to "cave", "home" to "cave", "work" to "hunt", "job" to "hunt",
+            "boss" to "chief", "great" to "very good", "awesome" to "very good", "cool" to "good",
+            "sleep" to "close eyes", "tired" to "need sleep", "game" to "play stick", "lol" to "ha ha ha",
+            "dead" to "no move", "kill" to "smash", "angry" to "raaah", "mad" to "raaah",
+            "love" to "like very much", "stupid" to "head rock", "idiot" to "rock head", "thanks" to "ugh thanks",
+            "dude" to "tribe-mate", "bro" to "tribe-mate", "school" to "learn-cave", "water" to "wet",
+            "beer" to "happy water", "why" to "why ugh", "bye" to "go now"
+        )
+    }
+
+    private fun caveman(s: String): String {
+        var t = phraseReplace(s, cavePhrases)
+        t = dictReplace(t, caveDict)
+        val stop = listOf(
+            "the", "a", "an", "is", "are", "am", "was", "were", "be", "been", "of", "to", "for", "with",
+            "that", "this", "it", "its", "in", "on", "at", "as", "by", "so", "just", "really", "very", "do",
+            "does", "did", "will", "would", "can", "could", "should", "have", "has", "had"
+        )
+        val parts = t.split(" ").filter { it.isNotEmpty() && it.lowercase() !in stop }
+        var res = parts.joinToString(" ").uppercase()
+        res = flavorPunct(res, listOf("UGH"), emptyList(), 0.4, 0.0)
+        return res + " " + pick(listOf("UGH.", "OOGA BOOGA.", "ME SMASH.", "GRUNT.", "FIRE GOOD.", "MAMMOTH BIG."))
+    }
+
+    // ---------- SPEAK LIKE: Whisper, Shout, Mocking, Cat, Dog ----------
+    private fun whisper(s: String): String =
+        pick(listOf("*leans in* ", "*glances over shoulder* ", "psst... ", "*cups hand to mouth* ")) +
+            mapChars(s.lowercase(), tinyMap) + pick(listOf("...", " ...shh.", "..."))
+
+    private fun elongateVowel(w: String): String {
+        val i = w.indexOfFirst { "AEIOU".indexOf(it) >= 0 }
+        if (i < 0) return w
+        val n = 2 + rnd.nextInt(4)
+        return w.substring(0, i + 1) + w[i].toString().repeat(n) + w.substring(i + 1)
+    }
+
+    private fun shout(s: String): String {
+        var t = mapWords(s.uppercase()) { w ->
+            if (w.length >= 2 && rnd.nextInt(3) == 0) elongateVowel(w)
+            else if (w.length >= 3 && rnd.nextInt(4) == 0) "**$w**"
+            else null
+        }
+        val sb = StringBuilder()
+        for (ch in t) {
+            if (ch == '.') sb.append('!')
+            else if (ch == '?') sb.append("?!")
+            else if (ch == '!') sb.append("!!!")
+            else sb.append(ch)
+        }
+        t = sb.toString().trimEnd() + "!!"
+        if (rnd.nextInt(2) == 0) {
+            t += " " + pick(listOf("I SAID", "CAN YOU HEAR ME", "LISTEN TO ME", "HELLOOOO", "AAAAAAAAA", "WHY ARE WE YELLING", "I'M NOT SHOUTING, YOU'RE SHOUTING"))
+        }
+        return t
+    }
 
     private fun mocking(s: String): String {
         val sb = StringBuilder()
@@ -418,60 +786,240 @@ class ChatEncoder : Plugin() {
         return sb.toString()
     }
 
-    private fun doge(s: String): String =
-        s.lowercase() + " " + pick(listOf("wow", "such text", "much language", "very speak", "so cool", "amaze"))
-
-    private fun robot(s: String): String = "BEEP BOOP. " + s.uppercase() + ". END OF TRANSMISSION."
-
     private fun animalWords(s: String, words: List<String>): String =
         mapWords(s) { w -> matchCase(w, words[(w.length - 1).coerceAtLeast(0) % words.size]) }
 
-    private fun cat(s: String): String = animalWords(s, listOf("mew", "meow", "mrrp", "mrow", "purrr", "meeeow"))
-
-    private fun dog(s: String): String = animalWords(s, listOf("woof", "bork", "arf", "bark", "ruff", "borf"))
-
-    private fun caveman(s: String): String {
-        val stop = listOf("the", "a", "an", "is", "are", "am", "of", "to", "and")
-        val parts = s.split(" ").filter { it.lowercase() !in stop }
-        return parts.joinToString(" ").uppercase() + " UGH."
+    private fun cat(s: String): String {
+        val t = animalWords(s, listOf("mew", "meow", "mrrp", "mrow", "purrr", "meeeow"))
+        return if (rnd.nextInt(3) == 0) t + " " + pick(listOf("*purrs*", "*stares at nothing*", "*knocks your cup off the table*", "*zoomies at 3am*")) else t
     }
 
-    private fun shout(s: String): String = s.uppercase() + "!!!"
+    private fun dog(s: String): String {
+        val t = animalWords(s, listOf("woof", "bork", "arf", "bark", "ruff", "borf"))
+        return if (rnd.nextInt(3) == 0) t + " " + pick(listOf("*wags tail*", "*zoomies*", "*tilts head*", "*fetches a stick*")) else t
+    }
 
-    private fun whisper(s: String): String = "*whispers* " + s.lowercase() + "..."
+    // ---------- SPEAK LIKE: Drunk ----------
+    private fun drunkBase(): Double {
+        val idleMin = (System.currentTimeMillis() - drunkLast) / 60000.0
+        val c = drunkCount - idleMin * 0.5
+        return if (c < 0.0) 0.0 else c
+    }
+
+    private fun currentDrunk(): Double {
+        val lv = 0.3 + 0.12 * drunkBase()
+        return if (lv > 1.0) 1.0 else lv
+    }
+
+    private val kbAdj: Map<Char, String> by lazy {
+        mapOf(
+            'q' to "wa", 'w' to "qes", 'e' to "wrd", 'r' to "etf", 't' to "ryg", 'y' to "tuh", 'u' to "yij",
+            'i' to "uok", 'o' to "ipl", 'p' to "ol", 'a' to "qsz", 's' to "awdx", 'd' to "sefc", 'f' to "drgv",
+            'g' to "fthb", 'h' to "gyjn", 'j' to "hukm", 'k' to "jil", 'l' to "kop", 'z' to "asx", 'x' to "zsc",
+            'c' to "xdv", 'v' to "cfb", 'b' to "vgn", 'n' to "bhm", 'm' to "nj"
+        )
+    }
+
+    private val drunkShort: Map<String, List<String>> by lazy {
+        mapOf(
+            "you" to listOf("u", "yoou", "ya", "yu"),
+            "your" to listOf("ur", "yer", "yur"),
+            "you're" to listOf("ur", "yure", "yer"),
+            "the" to listOf("da", "teh", "tha", "thhe"),
+            "my" to listOf("mah", "mmy", "my my"),
+            "are" to listOf("r", "arr", "ahr"),
+            "and" to listOf("n", "an", "annd"),
+            "to" to listOf("2", "ta", "tooo"),
+            "i'm" to listOf("im", "i'mmm", "imma"),
+            "i" to listOf("i", "I", "iii"),
+            "going" to listOf("goin", "gonna", "goinnn"),
+            "want" to listOf("wanna", "wan", "wannnt"),
+            "what" to listOf("wha", "whut", "whaaat", "wat"),
+            "love" to listOf("luv", "looove", "lurve"),
+            "really" to listOf("reeeally", "rly", "reely", "reaaally"),
+            "dude" to listOf("duuude", "dud", "broooo"),
+            "bro" to listOf("brooo", "brooooo", "bruh", "bro bro"),
+            "hello" to listOf("helloooo", "hhhey", "hellooo"),
+            "hi" to listOf("hiiii", "heyyy", "hhi"),
+            "hey" to listOf("heyyy", "heeey", "hhey"),
+            "yes" to listOf("yesssh", "yeeesh", "yaaas", "yesh"),
+            "no" to listOf("nooo", "nooooo", "nuh", "noooo"),
+            "okay" to listOf("okayyy", "okie", "okshay", "k"),
+            "ok" to listOf("okayyy", "okshay", "k", "okie"),
+            "friend" to listOf("freind", "frennd", "frendd"),
+            "friends" to listOf("freinds", "frennds"),
+            "best" to listOf("bessst", "beshht", "bestest"),
+            "know" to listOf("knoww", "kno", "noo"),
+            "think" to listOf("thinkk", "fink", "thnik"),
+            "why" to listOf("whyyy", "whhy", "wy"),
+            "how" to listOf("howww", "hwo", "hoow"),
+            "can't" to listOf("cant", "caaan't", "cnat"),
+            "don't" to listOf("dont", "doooon't", "dnt"),
+            "just" to listOf("jusst", "jus", "juuust"),
+            "with" to listOf("wit", "wiff", "wihth"),
+            "because" to listOf("cuz", "becuz", "becausee"),
+            "please" to listOf("pleeease", "plz", "pleasee"),
+            "sorry" to listOf("sorryyy", "sowwy", "sorrrry"),
+            "thanks" to listOf("thankss", "thanx", "thankiesh"),
+            "beautiful" to listOf("beautifulll", "beautiful!!", "bewtiful"),
+            "amazing" to listOf("amazzzing", "amaazing", "ahmazing"),
+            "drink" to listOf("drinkk", "dinnk", "drrrink"),
+            "shot" to listOf("shotttt", "shhot", "shoot"),
+            "home" to listOf("hoooome", "hom", "homee")
+        )
+    }
+
+    private val drunkFillers = listOf(
+        "*hic*", "*burp*", "...", "uhh", "umm", "like", "dude", "bro", "man", "wait", "okay", "listen",
+        "no but", "right?", "shhh", "heh", "hehe", "lol", "wait what", "*hiccup*"
+    )
+
+    private val drunkTangents = listOf(
+        "(wait is that a dog??)", "(sorry i got distracted by a pigeon)", "(my pizza just arrived)",
+        "...did u know octopuses have 3 hearts", "(who turned the lights off??)",
+        "(i forgot where i was going with this)", "(this carpet is so soft)", "(wait who is that guy)",
+        "(do u ever just look at ur hands)", "(i think i'm in the wrong house)", "(where's my other shoe)",
+        "(sorry my phone fell in my drink)", "(i'm totally fine btw)", "(is the floor supposed to be moving)"
+    )
+
+    private val drunkCorrect = listOf("— no wait —", "— sorry —", "...i mean —", "— actually no —")
+
+    private val drunkPre = listOf(
+        "ok ok ok listen—", "hey. hey. HEY.", "guys. guys. guys.", "shhh shhh shh", "bro bro bro",
+        "dude i swear", "okay but like", "i'm not even drunk but", "BREAKING NEWS:", "ok so basically",
+        "alright alright alright", "wait wait wait wait", "hiiii", "heyyyy everyone"
+    )
+
+    private val drunkSuf = listOf(
+        "i love you guys so much", "you're my best friend", "*hic*", "wait what", "where's my phone",
+        "i'm fine i'm FINE", "who wants a shot??", "i can't feel my face lol", "...what was i saying",
+        "anyway i'm gonna go lie on the floor", "the ceiling is spinning lol", "ur all so pretty",
+        "this is the best day of my life", "i should text my ex", "i just wanna go home", "i'm gonna cry",
+        "this song slaps", "tell my mom i love her", "i think i lost my keys", "wait why am i on the floor",
+        "i love everyone here", "does anyone have water", "...i forgot what i said"
+    )
+
+    private val drunkEmoji = listOf("🍺", "🍻", "🥴", "🤪", "🥂")
+
+    private fun slurS(w: String): String {
+        val idx = w.indexOf('s')
+        if (idx < 0 || idx == w.length - 1) return w
+        return w.substring(0, idx) + "sh" + w.substring(idx + 1)
+    }
+
+    private fun drunkWord(w: String, lv: Double): String {
+        var base = w
+        val sp = drunkShort[w.lowercase()]
+        if (sp != null && rnd.nextDouble() < 0.4 + 0.5 * lv) base = matchCase(w, pick(sp))
+        if (base.length > 5 && base.lowercase().endsWith("ing") && rnd.nextDouble() < 0.45 + 0.4 * lv) {
+            base = base.substring(0, base.length - 3) + "in'"
+        }
+        if (rnd.nextDouble() < 0.25 + 0.45 * lv) base = slurS(base)
+        val sb = StringBuilder()
+        var i = 0
+        while (i < base.length) {
+            val c = base[i]
+            if (!c.isLetter()) {
+                sb.append(c)
+                i++
+                continue
+            }
+            val lc = c.lowercaseChar()
+            val vowel = "aeiou".indexOf(lc) >= 0
+            val r = rnd.nextDouble()
+            if (vowel && base.length > 3 && r < 0.02 + 0.05 * lv) {
+                i++
+                continue
+            }
+            if (r < 0.04 + 0.09 * lv) {
+                val adj = kbAdj[lc]
+                if (adj != null) {
+                    val a = adj[rnd.nextInt(adj.length)]
+                    sb.append(if (c.isUpperCase()) a.uppercaseChar() else a)
+                    i++
+                    continue
+                }
+            }
+            if (i + 1 < base.length && base[i + 1].isLetter() && r > 0.97 - 0.06 * lv) {
+                sb.append(base[i + 1])
+                sb.append(c)
+                i += 2
+                continue
+            }
+            if (vowel && rnd.nextDouble() < 0.10 + 0.22 * lv) {
+                val n = 1 + rnd.nextInt(2 + (3 * lv).toInt())
+                for (k in 0..n) sb.append(c)
+                i++
+                continue
+            }
+            if (rnd.nextDouble() < 0.02 + 0.06 * lv) {
+                sb.append(c.uppercaseChar())
+                i++
+                continue
+            }
+            sb.append(c)
+            i++
+        }
+        var res = sb.toString()
+        if (res.isNotEmpty() && res.last().isLetter() && rnd.nextDouble() < 0.10 + 0.30 * lv) {
+            val n = 1 + rnd.nextInt(3 + (3 * lv).toInt())
+            res += res.last().toString().repeat(n)
+        }
+        return res
+    }
 
     private fun drunk(s: String): String {
-        val sb = StringBuilder()
-        for (ch in s) {
-            sb.append(ch)
-            if ("aeiouAEIOU".indexOf(ch) >= 0 && rnd.nextInt(3) == 0) {
-                val n = 1 + rnd.nextInt(3)
-                for (k in 0 until n) sb.append(ch)
-            } else if (ch == ' ' && rnd.nextInt(6) == 0) {
-                sb.append("*hic* ")
-            }
+        val lv = currentDrunk()
+        var total = 0
+        mapWords(s) { _ ->
+            total++
+            null
         }
-        return sb.toString()
-    }
-
-    private fun uwu(s: String): String {
-        val sb = StringBuilder()
+        val tangentAt = if (total >= 4 && rnd.nextDouble() < 0.10 + 0.35 * lv) 2 + rnd.nextInt(total - 2) else -1
+        var correctDone = false
+        val out = StringBuilder()
+        var idx = 0
         var i = 0
         while (i < s.length) {
             val c = s[i]
-            if (c == 'r' || c == 'l') {
-                sb.append('w')
-            } else if (c == 'R' || c == 'L') {
-                sb.append('W')
-            } else if (c == 'n' || c == 'N') {
-                sb.append(c)
-                if (i + 1 < s.length && "aeiouAEIOU".indexOf(s[i + 1]) >= 0) sb.append(if (c == 'n') 'y' else 'Y')
+            if (c.isLetter()) {
+                var j = i
+                while (j < s.length && (s[j].isLetter() || s[j] == '\'')) j++
+                val w = s.substring(i, j)
+                val prog = if (total > 1) idx.toDouble() / (total - 1) else 0.5
+                var l2 = lv * (0.65 + 0.7 * prog)
+                if (l2 > 1.2) l2 = 1.2
+                if (idx > 0 && rnd.nextDouble() < 0.04 + 0.09 * l2) out.append(w).append(' ')
+                out.append(drunkWord(w, l2))
+                if (idx == tangentAt) out.append(' ').append(pick(drunkTangents))
+                if (!correctDone && rnd.nextDouble() < 0.025 + 0.05 * l2) {
+                    out.append(' ').append(pick(drunkCorrect))
+                    correctDone = true
+                }
+                if (rnd.nextDouble() < 0.05 + 0.15 * l2) {
+                    val f = pick(drunkFillers)
+                    if (f == "...") out.append("...") else out.append(' ').append(f)
+                }
+                idx++
+                i = j
             } else {
-                sb.append(c)
+                if (c == ' ' && rnd.nextDouble() < 0.02 + 0.05 * lv) {
+                    i++
+                    continue
+                }
+                if (c == '.' && rnd.nextDouble() < 0.25 * lv) out.append("...")
+                else if (c == '!' && rnd.nextDouble() < 0.5 * lv) out.append("!!!")
+                else if (c == '?' && rnd.nextDouble() < 0.5 * lv) out.append("???")
+                else out.append(c)
+                i++
             }
-            i++
         }
-        return sb.toString() + " " + pick(listOf("UwU", "OwO", ">w<", "^w^", ":3", "nya~", "(´• ω •`)"))
+        var res = out.toString().trim()
+        if (rnd.nextDouble() < 0.25 + 0.30 * lv) res = pick(drunkPre) + " " + res
+        if (rnd.nextDouble() < 0.40 + 0.35 * lv) res = res + " " + pick(drunkSuf)
+        if (lv > 0.7 && rnd.nextDouble() < 0.45) res = res + " " + pick(drunkSuf)
+        if (rnd.nextDouble() < 0.20 + 0.25 * lv) res = res + " " + pick(drunkEmoji)
+        return res
     }
 
     // ---------- EMOJI & FUN ----------
@@ -819,6 +1367,7 @@ class ChatEncoder : Plugin() {
             Enc("chunky", "Chunky", gFonts) { mapChars(it, chunkyMap) },
             Enc("currency", "Currency", gFonts) { mapChars(it, currencyMap) },
 
+            Enc("drunk", "Drunk (gets worse the more you send)", gSpeak) { drunk(it) },
             Enc("uwu", "UwU speak", gSpeak) { uwu(it) },
             Enc("pirate", "Pirate", gSpeak) { pirate(it) },
             Enc("shakespeare", "Shakespeare", gSpeak) { shakespeare(it) },
@@ -830,7 +1379,6 @@ class ChatEncoder : Plugin() {
             Enc("caveman", "Caveman", gSpeak) { caveman(it) },
             Enc("shout", "SHOUTING", gSpeak) { shout(it) },
             Enc("whisper", "Whisper", gSpeak) { whisper(it) },
-            Enc("drunk", "Drunk", gSpeak) { drunk(it) },
 
             Enc("emojify", "Emojify (words become emoji)", gFun) { emojify(it) },
             Enc("clap", "Clap 👏 back", gFun) { clap(it) },
@@ -916,11 +1464,13 @@ class ChatEncoder : Plugin() {
         val m = mode()
         var out: String? = null
         var used = ""
+        var usedId = ""
         if (m != "random") {
             val e = encs.firstOrNull { it.id == m }
             if (e != null) {
                 out = encodeText(text, e.fn)
                 used = e.name
+                usedId = e.id
             }
         }
         if (out == null) {
@@ -936,6 +1486,7 @@ class ChatEncoder : Plugin() {
                 if (o.length <= limit) {
                     out = o
                     used = e.name
+                    usedId = e.id
                     lastRandom = e.id
                     break
                 }
@@ -944,6 +1495,7 @@ class ChatEncoder : Plugin() {
                 val b = encs.first { it.id == "braille" }
                 out = encodeText(text, b.fn)
                 used = b.name
+                usedId = b.id
             }
         }
         var res: String = out ?: return null
@@ -955,6 +1507,10 @@ class ChatEncoder : Plugin() {
         sent[res] = text
         sentNorm[norm(res)] = text
         saveSent()
+        if (usedId == "drunk") {
+            drunkCount = drunkBase() + 1.0
+            drunkLast = System.currentTimeMillis()
+        }
         lastNote = "encoded with $used"
         return res
     }
@@ -1460,6 +2016,7 @@ class ChatEncoder : Plugin() {
         val sb = StringBuilder()
         sb.append("Encoder: ").append(if (isOn()) "ON" else "OFF").append(", language: ").append(modeName()).append('\n')
         sb.append("My messages show as: ").append(if (showEnglish()) "English" else "as sent").append('\n')
+        sb.append("Drunk level: ").append((currentDrunk() * 100).toInt()).append("%\n")
         sb.append("Send hook, layer 1 (message content): ").append(hookL1).append(" patched\n")
         sb.append("Send hook, layer 2 (REST params): ").append(hookL2).append(" patched\n")
         sb.append("Display hooks: ").append(hookRenderN).append(" text hooks, configure hook ")
@@ -1535,7 +2092,7 @@ class ChatEncoder : Plugin() {
             "enc", "Chat Encoder: turn on/off, pick the language, show English or as sent",
             listOf(
                 Utils.createCommandOption(ApplicationCommandType.BOOLEAN, "on", "Turn encoding on or off"),
-                Utils.createCommandOption(ApplicationCommandType.STRING, "mode", "random, uwu, pirate, gothic, emojify, banner, braille, morse ..."),
+                Utils.createCommandOption(ApplicationCommandType.STRING, "mode", "random, drunk, uwu, pirate, gothic, emojify, banner, braille ..."),
                 Utils.createCommandOption(ApplicationCommandType.BOOLEAN, "english", "True: my messages show as English. False: as sent")
             )
         ) { ctx ->
@@ -1562,6 +2119,12 @@ class ChatEncoder : Plugin() {
             msg.append("Encoder ").append(if (on) "ON" else "OFF").append(", language: ").append(modeName())
                 .append(", my messages show as: ").append(if (eng) "English" else "as sent")
             CommandsAPI.CommandResult(msg.toString(), null, false)
+        }
+
+        commands.registerCommand("encsober", "Sober up the Drunk language", emptyList()) { _ ->
+            drunkCount = 0.0
+            drunkLast = 0L
+            CommandsAPI.CommandResult("You're sober again. Boring.", null, false)
         }
 
         commands.registerCommand("encstatus", "Show what the Chat Encoder is doing", emptyList()) { _ ->

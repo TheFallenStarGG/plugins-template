@@ -370,8 +370,12 @@ class Scp096 : Plugin() {
         }
         val content = fld(msg, "content") as? String
         if (content != null) {
-            val re = Regex("(tenor\\.com/|giphy\\.com/(gifs|media)|\\.gif(\\?|\\s|\\z))", RegexOption.IGNORE_CASE)
-            if (re.containsMatchIn(content)) return true
+            val lc = content.lowercase()
+            if (lc.contains("tenor.com/") || lc.contains("giphy.com/gifs") ||
+                lc.contains("giphy.com/media") || lc.contains(".gif")
+            ) {
+                return true
+            }
         }
         return false
     }

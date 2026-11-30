@@ -27,9 +27,11 @@ import com.aliucord.api.CommandsAPI
 import com.aliucord.entities.Plugin
 import com.aliucord.patcher.Hook
 import com.aliucord.patcher.PreHook
+import com.aliucord.patcher.after
 import com.discord.api.commands.ApplicationCommandType
 import com.discord.stores.StoreStream
 import com.discord.widgets.chat.list.adapter.WidgetChatListAdapterItemMessage
+import com.discord.widgets.chat.list.entries.ChatListEntry
 import com.discord.widgets.chat.list.entries.MessageEntry
 import org.json.JSONObject
 import java.lang.ref.WeakReference
@@ -38,7 +40,13 @@ import java.util.Random
 @AliucordPlugin
 class ChatEncoder : Plugin() {
 
-    private class Enc(val id: String, val name: String, val fn: (String) -> String)
+    private class Enc(
+        val id: String,
+        val name: String,
+        val group: String,
+        val prev: String? = null,
+        val fn: (String) -> String
+    )
 
     private val ui = Handler(Looper.getMainLooper())
     private val rnd = Random()
@@ -46,14 +54,17 @@ class ChatEncoder : Plugin() {
     private var running = false
     private var btnRef: WeakReference<View>? = null
     private var chatRef: WeakReference<RecyclerView>? = null
-    private var myId: Long? = null
     private var hookL1 = 0
     private var hookL2 = 0
-    private var hookRenderOk = false
+    private var hookRenderN = 0
+    private var hookConfigureOk = false
+    private var renderCalls = 0
+    private var renderHits = 0
     private var lastNote = "nothing sent yet"
     private var lastToolbar = "not tried yet"
     private var lastRandom = ""
     private val sent = LinkedHashMap<String, String>()
+    private val sentNorm = HashMap<String, String>()
 
     private val cBg = 0xFF313338.toInt()
     private val cText = 0xFFDBDEE1.toInt()
@@ -61,6 +72,13 @@ class ChatEncoder : Plugin() {
     private val cIcon = 0xFFB5BAC1.toInt()
     private val cBlurple = 0xFF5865F2.toInt()
     private val cGreen = 0xFF57F287.toInt()
+
+    private val gFonts = "FANCY FONTS"
+    private val gSpeak = "SPEAK LIKE..."
+    private val gFun = "EMOJI & FUN"
+    private val gScripts = "ALPHABETS"
+    private val gCodes = "CODES & CIPHERS"
+    private val groups = listOf(gFonts, gSpeak, gFun, gScripts, gCodes)
 
     // ---------- settings ----------
     private fun isOn(): Boolean = settings.getString("on", "0") == "1"
@@ -77,6 +95,22 @@ class ChatEncoder : Plugin() {
     private fun call(o: Any?, name: String): Any? {
         if (o == null) return null
         return try { o.javaClass.getMethod(name).invoke(o) } catch (e: Throwable) { null }
+    }
+
+    private fun fld(o: Any?, name: String): Any? {
+        var c: Class<*>? = o?.javaClass
+        while (c != null) {
+            try {
+                val f = c.getDeclaredField(name)
+                f.isAccessible = true
+                return f.get(o)
+            } catch (e: NoSuchFieldException) {
+            } catch (e: Throwable) {
+                return null
+            }
+            c = c.superclass
+        }
+        return null
     }
 
     private fun safe(what: String, block: () -> Unit) {
@@ -112,7 +146,21 @@ class ChatEncoder : Plugin() {
         return if (id != 0) root.findViewById(id) else null
     }
 
-    // ---------- the encoders ----------
+    private fun <T> pick(l: List<T>): T = l[rnd.nextInt(l.size)]
+
+    private fun clip(s: String, n: Int): String {
+        if (s.length <= n) return s
+        var e = n
+        if (e > 0 && Character.isHighSurrogate(s[e - 1])) e--
+        return s.substring(0, e) + "…"
+    }
+
+    private fun norm(s: String): String {
+        val sb = StringBuilder()
+        for (c in s) if (!c.isWhitespace()) sb.append(c)
+        return sb.toString()
+    }
+
     private fun cps(s: String): List<Int> {
         val out = ArrayList<Int>()
         var i = 0
@@ -124,6 +172,462 @@ class ChatEncoder : Plugin() {
         return out
     }
 
+    private fun mapChars(s: String, map: Map<Char, Char>): String {
+        val sb = StringBuilder()
+        for (ch in s) sb.append(map[ch.lowercaseChar()] ?: ch)
+        return sb.toString()
+    }
+
+    private fun mapWords(s: String, f: (String) -> String?): String {
+        val out = StringBuilder()
+        var i = 0
+        while (i < s.length) {
+            if (s[i].isLetter()) {
+                var j = i
+                while (j < s.length && (s[j].isLetter() || s[j] == '\'')) j++
+                val w = s.substring(i, j)
+                out.append(f(w) ?: w)
+                i = j
+            } else {
+                out.append(s[i])
+                i++
+            }
+        }
+        return out.toString()
+    }
+
+    private fun matchCase(orig: String, rep: String): String {
+        if (rep.isEmpty() || orig.isEmpty()) return rep
+        if (orig.length > 1 && orig.all { it.isUpperCase() }) return rep.uppercase()
+        if (orig[0].isUpperCase()) return rep.substring(0, 1).uppercase() + rep.substring(1)
+        return rep
+    }
+
+    private fun dictReplace(s: String, dict: Map<String, String>): String =
+        mapWords(s) { w ->
+            val r = dict[w.lowercase()]
+            if (r == null) null else matchCase(w, r)
+        }
+
+    // ---------- FANCY FONTS ----------
+    private fun mathAlpha(s: String, upper: Int, lower: Int, digit: Int, holes: Map<Char, Int>?): String {
+        val sb = StringBuilder()
+        for (ch in s) {
+            val special = holes?.get(ch)
+            if (special != null) sb.appendCodePoint(special)
+            else if (ch in 'A'..'Z') sb.appendCodePoint(upper + (ch - 'A'))
+            else if (ch in 'a'..'z') sb.appendCodePoint(lower + (ch - 'a'))
+            else if (ch in '0'..'9' && digit >= 0) sb.appendCodePoint(digit + (ch - '0'))
+            else sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    private val doubleHoles: Map<Char, Int> by lazy {
+        mapOf('C' to 0x2102, 'H' to 0x210D, 'N' to 0x2115, 'P' to 0x2119, 'Q' to 0x211A, 'R' to 0x211D, 'Z' to 0x2124)
+    }
+
+    private val smallCapsMap: Map<Char, Char> by lazy {
+        mapOf(
+            'a' to 'ᴀ', 'b' to 'ʙ', 'c' to 'ᴄ', 'd' to 'ᴅ', 'e' to 'ᴇ', 'f' to 'ꜰ', 'g' to 'ɢ',
+            'h' to 'ʜ', 'i' to 'ɪ', 'j' to 'ᴊ', 'k' to 'ᴋ', 'l' to 'ʟ', 'm' to 'ᴍ', 'n' to 'ɴ',
+            'o' to 'ᴏ', 'p' to 'ᴘ', 'q' to 'ǫ', 'r' to 'ʀ', 's' to 'ꜱ', 't' to 'ᴛ', 'u' to 'ᴜ',
+            'v' to 'ᴠ', 'w' to 'ᴡ', 'x' to 'x', 'y' to 'ʏ', 'z' to 'ᴢ'
+        )
+    }
+
+    private val tinyMap: Map<Char, Char> by lazy {
+        mapOf(
+            'a' to 'ᵃ', 'b' to 'ᵇ', 'c' to 'ᶜ', 'd' to 'ᵈ', 'e' to 'ᵉ', 'f' to 'ᶠ', 'g' to 'ᵍ',
+            'h' to 'ʰ', 'i' to 'ⁱ', 'j' to 'ʲ', 'k' to 'ᵏ', 'l' to 'ˡ', 'm' to 'ᵐ', 'n' to 'ⁿ',
+            'o' to 'ᵒ', 'p' to 'ᵖ', 'q' to 'ᑫ', 'r' to 'ʳ', 's' to 'ˢ', 't' to 'ᵗ', 'u' to 'ᵘ',
+            'v' to 'ᵛ', 'w' to 'ʷ', 'x' to 'ˣ', 'y' to 'ʸ', 'z' to 'ᶻ',
+            '0' to '⁰', '1' to '¹', '2' to '²', '3' to '³', '4' to '⁴', '5' to '⁵', '6' to '⁶',
+            '7' to '⁷', '8' to '⁸', '9' to '⁹'
+        )
+    }
+
+    private val animeMap: Map<Char, Char> by lazy {
+        mapOf(
+            'a' to 'ﾑ', 'b' to '乃', 'c' to 'ᄃ', 'd' to 'り', 'e' to '乇', 'f' to 'ｷ', 'g' to 'ム',
+            'h' to 'ん', 'i' to 'ﾉ', 'j' to 'ﾌ', 'k' to 'ズ', 'l' to 'ﾚ', 'm' to 'ﾶ', 'n' to '刀',
+            'o' to 'の', 'p' to 'ｱ', 'q' to 'ゐ', 'r' to '尺', 's' to '丂', 't' to 'ｲ', 'u' to 'ひ',
+            'v' to '√', 'w' to 'W', 'x' to 'ﾒ', 'y' to 'ﾘ', 'z' to '乙'
+        )
+    }
+
+    private val chunkyMap: Map<Char, Char> by lazy {
+        mapOf(
+            'a' to 'ᗩ', 'b' to 'ᗷ', 'c' to 'ᑕ', 'd' to 'ᗪ', 'e' to 'ᗴ', 'f' to 'ᖴ', 'g' to 'Ǥ',
+            'h' to 'ᕼ', 'i' to 'ᓰ', 'j' to 'ᒚ', 'k' to 'ᛕ', 'l' to 'ᒪ', 'm' to 'ᗰ', 'n' to 'ᑎ',
+            'o' to 'ᗝ', 'p' to 'ᑭ', 'q' to 'ᑫ', 'r' to 'ᖇ', 's' to 'Տ', 't' to 'Ͳ', 'u' to 'ᑌ',
+            'v' to 'ᐯ', 'w' to 'ᗯ', 'x' to '᙭', 'y' to 'Ƴ', 'z' to 'ᘔ'
+        )
+    }
+
+    private val currencyMap: Map<Char, Char> by lazy {
+        mapOf(
+            'a' to '₳', 'b' to '฿', 'c' to '₵', 'd' to 'Đ', 'e' to 'Ɇ', 'f' to '₣', 'g' to '₲',
+            'h' to 'Ⱨ', 'i' to 'ł', 'j' to 'J', 'k' to '₭', 'l' to 'Ⱡ', 'm' to '₥', 'n' to '₦',
+            'o' to 'Ø', 'p' to '₱', 'q' to 'Q', 'r' to 'Ɽ', 's' to '₴', 't' to '₮', 'u' to 'Ʉ',
+            'v' to 'V', 'w' to '₩', 'x' to 'Ӿ', 'y' to 'Ɏ', 'z' to 'Ⱬ'
+        )
+    }
+
+    private fun circled(s: String): String {
+        val sb = StringBuilder()
+        for (ch in s) {
+            if (ch in 'a'..'z') sb.append((0x24D0 + (ch - 'a')).toChar())
+            else if (ch in 'A'..'Z') sb.append((0x24B6 + (ch - 'A')).toChar())
+            else if (ch in '1'..'9') sb.append((0x2460 + (ch - '1')).toChar())
+            else if (ch == '0') sb.append('\u24EA')
+            else sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    private fun boxed(s: String): String {
+        val sb = StringBuilder()
+        for (ch in s) {
+            val l = ch.lowercaseChar()
+            if (l in 'a'..'z') sb.appendCodePoint(0x1F130 + (l - 'a')) else sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    private fun parenthesized(s: String): String {
+        val sb = StringBuilder()
+        for (ch in s) {
+            val l = ch.lowercaseChar()
+            if (l in 'a'..'z') sb.append((0x249C + (l - 'a')).toChar()) else sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    private fun combining(s: String, mark: Char): String {
+        val sb = StringBuilder()
+        for (ch in s) {
+            sb.append(ch)
+            if (!ch.isWhitespace()) sb.append(mark)
+        }
+        return sb.toString()
+    }
+
+    private fun fullwidth(s: String): String {
+        val sb = StringBuilder()
+        for (ch in s) {
+            val code = ch.code
+            if (code in 0x21..0x7E) sb.append((code + 0xFEE0).toChar())
+            else if (ch == ' ') sb.append('\u3000')
+            else sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    private val flipMap: Map<Char, Char> by lazy {
+        mapOf(
+            'a' to 'ɐ', 'b' to 'q', 'c' to 'ɔ', 'd' to 'p', 'e' to 'ǝ', 'f' to 'ɟ', 'g' to 'ƃ',
+            'h' to 'ɥ', 'i' to 'ᴉ', 'j' to 'ɾ', 'k' to 'ʞ', 'l' to 'l', 'm' to 'ɯ', 'n' to 'u',
+            'o' to 'o', 'p' to 'd', 'q' to 'b', 'r' to 'ɹ', 's' to 's', 't' to 'ʇ', 'u' to 'n',
+            'v' to 'ʌ', 'w' to 'ʍ', 'x' to 'x', 'y' to 'ʎ', 'z' to 'z',
+            'A' to '∀', 'B' to 'ᗺ', 'C' to 'Ɔ', 'D' to 'ᗡ', 'E' to 'Ǝ', 'F' to 'Ⅎ', 'G' to '⅁',
+            'H' to 'H', 'I' to 'I', 'J' to 'ſ', 'K' to '⋊', 'L' to '˥', 'M' to 'W', 'N' to 'N',
+            'O' to 'O', 'P' to 'Ԁ', 'Q' to 'Ό', 'R' to 'ᴚ', 'S' to 'S', 'T' to '⊥', 'U' to '∩',
+            'V' to 'Λ', 'W' to 'M', 'X' to 'X', 'Y' to '⅄', 'Z' to 'Z',
+            '0' to '0', '1' to 'Ɩ', '2' to 'ᄅ', '3' to 'Ɛ', '4' to 'ㄣ', '5' to 'ϛ', '6' to '9',
+            '7' to 'ㄥ', '8' to '8', '9' to '6',
+            '.' to '˙', ',' to '\'', '\'' to ',', '!' to '¡', '?' to '¿', '(' to ')', ')' to '(',
+            '[' to ']', ']' to '[', '{' to '}', '}' to '{', '<' to '>', '>' to '<', '&' to '⅋',
+            '_' to '‾', ';' to '؛'
+        )
+    }
+
+    private fun upsideDown(s: String): String {
+        val sb = StringBuilder()
+        for (c in s) sb.append(flipMap[c] ?: c)
+        return sb.reverse().toString()
+    }
+
+    private fun backwards(s: String): String = StringBuilder(s).reverse().toString()
+
+    private fun zalgo(s: String): String {
+        val sb = StringBuilder()
+        for (ch in s) {
+            sb.append(ch)
+            if (ch.isLetterOrDigit()) {
+                val n = 1 + rnd.nextInt(3)
+                for (k in 0 until n) sb.append((0x0300 + rnd.nextInt(0x70)).toChar())
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun spaced(s: String): String {
+        val sb = StringBuilder()
+        for (ch in s) {
+            if (ch == ' ') sb.append("   ") else {
+                sb.append(ch)
+                sb.append(' ')
+            }
+        }
+        return sb.toString().trimEnd()
+    }
+
+    // ---------- SPEAK LIKE ----------
+    private val pirateDict: Map<String, String> by lazy {
+        mapOf(
+            "you" to "ye", "your" to "yer", "you're" to "ye be", "my" to "me", "the" to "th'",
+            "is" to "be", "are" to "be", "am" to "be", "hello" to "ahoy", "hi" to "ahoy", "hey" to "ahoy",
+            "friend" to "matey", "friends" to "mateys", "bro" to "matey", "man" to "matey", "dude" to "matey",
+            "yes" to "aye", "yeah" to "aye", "no" to "nay", "stop" to "avast", "money" to "doubloons",
+            "food" to "grub", "drink" to "grog", "very" to "mighty", "girl" to "lass", "boy" to "lad",
+            "wow" to "blimey", "what" to "wot", "for" to "fer", "of" to "o'", "to" to "t'", "with" to "wit'",
+            "and" to "an'", "lol" to "yarr har har", "ship" to "vessel", "gold" to "treasure"
+        )
+    }
+
+    private fun pirate(s: String): String =
+        dictReplace(s, pirateDict) + pick(listOf(" Arrr!", " Yarr!", " Shiver me timbers!", " Yo ho ho!"))
+
+    private val shakeDict: Map<String, String> by lazy {
+        mapOf(
+            "you" to "thou", "your" to "thy", "yours" to "thine", "are" to "art", "hello" to "hail",
+            "hi" to "hail", "hey" to "hail", "yes" to "aye", "no" to "nay", "my" to "mine",
+            "do" to "doth", "does" to "doth", "have" to "hast", "has" to "hath", "why" to "wherefore",
+            "where" to "whence", "really" to "verily", "very" to "most", "please" to "prithee",
+            "thanks" to "gramercy", "stop" to "hold", "good" to "gentle", "bad" to "foul",
+            "sorry" to "alas", "wow" to "zounds", "dude" to "good sir", "bro" to "good sir",
+            "friend" to "companion", "lol" to "hark, a jest", "it" to "'t", "okay" to "so be it"
+        )
+    }
+
+    private fun shakespeare(s: String): String =
+        dictReplace(s, shakeDict) + pick(listOf(", forsooth.", ", good sir.", ", prithee.", ", verily."))
+
+    private fun mocking(s: String): String {
+        val sb = StringBuilder()
+        var up = false
+        for (ch in s) {
+            if (ch.isLetter()) {
+                sb.append(if (up) ch.uppercaseChar() else ch.lowercaseChar())
+                up = !up
+            } else {
+                sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun doge(s: String): String =
+        s.lowercase() + " " + pick(listOf("wow", "such text", "much language", "very speak", "so cool", "amaze"))
+
+    private fun robot(s: String): String = "BEEP BOOP. " + s.uppercase() + ". END OF TRANSMISSION."
+
+    private fun animalWords(s: String, words: List<String>): String =
+        mapWords(s) { w -> matchCase(w, words[(w.length - 1).coerceAtLeast(0) % words.size]) }
+
+    private fun cat(s: String): String = animalWords(s, listOf("mew", "meow", "mrrp", "mrow", "purrr", "meeeow"))
+
+    private fun dog(s: String): String = animalWords(s, listOf("woof", "bork", "arf", "bark", "ruff", "borf"))
+
+    private fun caveman(s: String): String {
+        val stop = listOf("the", "a", "an", "is", "are", "am", "of", "to", "and")
+        val parts = s.split(" ").filter { it.lowercase() !in stop }
+        return parts.joinToString(" ").uppercase() + " UGH."
+    }
+
+    private fun shout(s: String): String = s.uppercase() + "!!!"
+
+    private fun whisper(s: String): String = "*whispers* " + s.lowercase() + "..."
+
+    private fun drunk(s: String): String {
+        val sb = StringBuilder()
+        for (ch in s) {
+            sb.append(ch)
+            if ("aeiouAEIOU".indexOf(ch) >= 0 && rnd.nextInt(3) == 0) {
+                val n = 1 + rnd.nextInt(3)
+                for (k in 0 until n) sb.append(ch)
+            } else if (ch == ' ' && rnd.nextInt(6) == 0) {
+                sb.append("*hic* ")
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun uwu(s: String): String {
+        val sb = StringBuilder()
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == 'r' || c == 'l') {
+                sb.append('w')
+            } else if (c == 'R' || c == 'L') {
+                sb.append('W')
+            } else if (c == 'n' || c == 'N') {
+                sb.append(c)
+                if (i + 1 < s.length && "aeiouAEIOU".indexOf(s[i + 1]) >= 0) sb.append(if (c == 'n') 'y' else 'Y')
+            } else {
+                sb.append(c)
+            }
+            i++
+        }
+        return sb.toString() + " " + pick(listOf("UwU", "OwO", ">w<", "^w^", ":3", "nya~", "(´• ω •`)"))
+    }
+
+    // ---------- EMOJI & FUN ----------
+    private val emojiDict: Map<String, String> by lazy {
+        mapOf(
+            "love" to "❤️", "heart" to "❤️", "happy" to "😄", "sad" to "😢", "angry" to "😡", "mad" to "😡",
+            "fire" to "🔥", "hot" to "🥵", "cold" to "🥶", "cool" to "😎", "pizza" to "🍕", "food" to "🍔",
+            "burger" to "🍔", "drink" to "🥤", "coffee" to "☕", "beer" to "🍺", "cake" to "🎂",
+            "dog" to "🐶", "cat" to "🐱", "fish" to "🐟", "bird" to "🐦", "sun" to "☀️", "moon" to "🌙",
+            "star" to "⭐", "rain" to "🌧️", "snow" to "❄️", "water" to "💧", "tree" to "🌳",
+            "flower" to "🌸", "money" to "💰", "car" to "🚗", "plane" to "✈️", "train" to "🚆",
+            "home" to "🏠", "house" to "🏠", "school" to "🏫", "game" to "🎮", "music" to "🎵",
+            "song" to "🎶", "phone" to "📱", "computer" to "💻", "book" to "📖", "time" to "⏰",
+            "sleep" to "😴", "tired" to "😴", "lol" to "😂", "lmao" to "😂", "laugh" to "😂", "cry" to "😭",
+            "kiss" to "😘", "yes" to "✅", "no" to "❌", "ok" to "👌", "okay" to "👌", "good" to "👍",
+            "bad" to "👎", "wow" to "😮", "think" to "🤔", "idea" to "💡", "ghost" to "👻",
+            "skull" to "💀", "dead" to "💀", "devil" to "😈", "angel" to "😇", "party" to "🎉",
+            "gift" to "🎁", "king" to "👑", "queen" to "👸", "eyes" to "👀", "look" to "👀",
+            "strong" to "💪", "run" to "🏃", "win" to "🏆", "bomb" to "💣", "rocket" to "🚀",
+            "robot" to "🤖", "alien" to "👽", "poop" to "💩", "hi" to "👋", "hello" to "👋",
+            "hey" to "👋", "bye" to "👋", "sorry" to "🙏", "please" to "🙏", "thanks" to "🙏",
+            "friend" to "🤝", "sword" to "⚔️", "sus" to "🤨"
+        )
+    }
+
+    private fun emojify(s: String): String =
+        mapWords(s) { w ->
+            val l = w.lowercase()
+            emojiDict[l] ?: (if (l.endsWith("s") && l.length > 2) emojiDict[l.substring(0, l.length - 1)] else null)
+        }
+
+    private fun clap(s: String): String = s.trim().replace(" ", " 👏 ")
+
+    private fun sparkle(s: String): String = "✨ " + s.trim().replace(" ", " ✨ ") + " ✨"
+
+    private fun hearts(s: String): String = s.trim().replace(" ", " 💖 ")
+
+    private fun kawaii(s: String): String = "✧･ﾟ: *✧･ﾟ:* " + s.trim() + " *:･ﾟ✧*:･ﾟ✧"
+
+    private val stormPool = listOf("✨", "🔥", "💀", "😂", "🥺", "😎", "🤩", "👀", "💯", "🎉", "🌈", "🍕", "🐸", "👻", "💖", "⚡")
+
+    private fun storm(s: String): String {
+        val out = StringBuilder()
+        var i = 0
+        while (i < s.length) {
+            if (s[i].isLetterOrDigit()) {
+                var j = i
+                while (j < s.length && (s[j].isLetterOrDigit() || s[j] == '\'')) j++
+                out.append(s.substring(i, j)).append(' ').append(pick(stormPool))
+                i = j
+            } else {
+                out.append(s[i])
+                i++
+            }
+        }
+        return out.toString()
+    }
+
+    private fun tiles(s: String): String {
+        val sb = StringBuilder()
+        for (ch in s) {
+            val l = ch.lowercaseChar()
+            if (l in 'a'..'z') {
+                sb.appendCodePoint(0x1F1E6 + (l - 'a'))
+                sb.append(' ')
+            } else if (ch == ' ') {
+                sb.append("  ")
+            } else {
+                sb.append(ch)
+            }
+        }
+        return sb.toString().trimEnd()
+    }
+
+    private fun stutter(s: String): String =
+        mapWords(s) { w ->
+            if (w.length >= 3 && rnd.nextInt(2) == 0) "${w[0]}-${w[0].lowercaseChar()}-$w" else null
+        }
+
+    private val fontRows: Map<Char, List<String>> by lazy {
+        mapOf(
+            'A' to listOf(" X ", "X X", "XXX", "X X", "X X"),
+            'B' to listOf("XX ", "X X", "XX ", "X X", "XX "),
+            'C' to listOf(" XX", "X  ", "X  ", "X  ", " XX"),
+            'D' to listOf("XX ", "X X", "X X", "X X", "XX "),
+            'E' to listOf("XXX", "X  ", "XX ", "X  ", "XXX"),
+            'F' to listOf("XXX", "X  ", "XX ", "X  ", "X  "),
+            'G' to listOf(" XX", "X  ", "X X", "X X", " XX"),
+            'H' to listOf("X X", "X X", "XXX", "X X", "X X"),
+            'I' to listOf("XXX", " X ", " X ", " X ", "XXX"),
+            'J' to listOf("  X", "  X", "  X", "X X", " X "),
+            'K' to listOf("X X", "X X", "XX ", "X X", "X X"),
+            'L' to listOf("X  ", "X  ", "X  ", "X  ", "XXX"),
+            'M' to listOf("X X", "XXX", "XXX", "X X", "X X"),
+            'N' to listOf("XX ", "X X", "X X", "X X", "X X"),
+            'O' to listOf(" X ", "X X", "X X", "X X", " X "),
+            'P' to listOf("XX ", "X X", "XX ", "X  ", "X  "),
+            'Q' to listOf(" X ", "X X", "X X", "XXX", " XX"),
+            'R' to listOf("XX ", "X X", "XX ", "X X", "X X"),
+            'S' to listOf(" XX", "X  ", " X ", "  X", "XX "),
+            'T' to listOf("XXX", " X ", " X ", " X ", " X "),
+            'U' to listOf("X X", "X X", "X X", "X X", "XXX"),
+            'V' to listOf("X X", "X X", "X X", "X X", " X "),
+            'W' to listOf("X X", "X X", "XXX", "XXX", "X X"),
+            'X' to listOf("X X", "X X", " X ", "X X", "X X"),
+            'Y' to listOf("X X", "X X", " X ", " X ", " X "),
+            'Z' to listOf("XXX", "  X", " X ", "X  ", "XXX"),
+            '0' to listOf("XXX", "X X", "X X", "X X", "XXX"),
+            '1' to listOf(" X ", "XX ", " X ", " X ", "XXX"),
+            '2' to listOf("XX ", "  X", " X ", "X  ", "XXX"),
+            '3' to listOf("XX ", "  X", " X ", "  X", "XX "),
+            '4' to listOf("X X", "X X", "XXX", "  X", "  X"),
+            '5' to listOf("XXX", "X  ", "XX ", "  X", "XX "),
+            '6' to listOf(" XX", "X  ", "XXX", "X X", "XXX"),
+            '7' to listOf("XXX", "  X", " X ", " X ", " X "),
+            '8' to listOf("XXX", "X X", "XXX", "X X", "XXX"),
+            '9' to listOf("XXX", "X X", "XXX", "  X", "XX "),
+            '!' to listOf(" X ", " X ", " X ", "   ", " X "),
+            '?' to listOf("XX ", "  X", " X ", "   ", " X "),
+            '.' to listOf("   ", "   ", "   ", "   ", " X ")
+        )
+    }
+
+    private fun banner(s: String): String {
+        val chars = ArrayList<Char>()
+        for (ch in s.uppercase()) {
+            if (fontRows.containsKey(ch) || ch == ' ') chars.add(ch)
+        }
+        if (chars.isEmpty()) return s
+        val sb = StringBuilder("```\n")
+        var i = 0
+        var first = true
+        while (i < chars.size) {
+            val chunk = chars.subList(i, minOf(i + 7, chars.size))
+            val block = StringBuilder()
+            for (r in 0 until 5) {
+                val line = StringBuilder()
+                for (c in chunk) {
+                    val rows = if (c == ' ') null else fontRows[c]
+                    val cells = rows?.get(r) ?: "   "
+                    for (x in cells) line.append(if (x == 'X') '█' else ' ')
+                    line.append(' ')
+                }
+                block.append(line.toString().trimEnd()).append('\n')
+            }
+            if (!first && sb.length + block.length + 8 > limit - 20) break
+            if (!first) sb.append('\n')
+            sb.append(block)
+            first = false
+            i += chunk.size
+        }
+        sb.append("```")
+        return sb.toString()
+    }
+
+    // ---------- ALPHABETS ----------
     private val brailleLetters = "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵"
 
     private fun braille(s: String): String {
@@ -163,6 +667,19 @@ class ChatEncoder : Plugin() {
         return sb.toString()
     }
 
+    private val runeLetters = "ᚨᛒᚲᛞᛖᚠᚷᚺᛁᛃᚲᛚᛗᚾᛟᛈᚲᚱᛊᛏᚢᚡᚹᚲᛃᛉ"
+
+    private fun runes(s: String): String {
+        val sb = StringBuilder()
+        for (ch in s) {
+            val l = ch.lowercaseChar()
+            val idx = l - 'a'
+            if (l in 'a'..'z' && idx < runeLetters.length) sb.append(runeLetters[idx]) else sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    // ---------- CODES & CIPHERS ----------
     private val morse: Map<Char, String> by lazy {
         mapOf(
             'a' to ".-", 'b' to "-...", 'c' to "-.-.", 'd' to "-..", 'e' to ".", 'f' to "..-.",
@@ -246,32 +763,6 @@ class ChatEncoder : Plugin() {
         return sb.toString()
     }
 
-    private val flipMap: Map<Char, Char> by lazy {
-        mapOf(
-            'a' to 'ɐ', 'b' to 'q', 'c' to 'ɔ', 'd' to 'p', 'e' to 'ǝ', 'f' to 'ɟ', 'g' to 'ƃ',
-            'h' to 'ɥ', 'i' to 'ᴉ', 'j' to 'ɾ', 'k' to 'ʞ', 'l' to 'l', 'm' to 'ɯ', 'n' to 'u',
-            'o' to 'o', 'p' to 'd', 'q' to 'b', 'r' to 'ɹ', 's' to 's', 't' to 'ʇ', 'u' to 'n',
-            'v' to 'ʌ', 'w' to 'ʍ', 'x' to 'x', 'y' to 'ʎ', 'z' to 'z',
-            'A' to '∀', 'B' to 'ᗺ', 'C' to 'Ɔ', 'D' to 'ᗡ', 'E' to 'Ǝ', 'F' to 'Ⅎ', 'G' to '⅁',
-            'H' to 'H', 'I' to 'I', 'J' to 'ſ', 'K' to '⋊', 'L' to '˥', 'M' to 'W', 'N' to 'N',
-            'O' to 'O', 'P' to 'Ԁ', 'Q' to 'Ό', 'R' to 'ᴚ', 'S' to 'S', 'T' to '⊥', 'U' to '∩',
-            'V' to 'Λ', 'W' to 'M', 'X' to 'X', 'Y' to '⅄', 'Z' to 'Z',
-            '0' to '0', '1' to 'Ɩ', '2' to 'ᄅ', '3' to 'Ɛ', '4' to 'ㄣ', '5' to 'ϛ', '6' to '9',
-            '7' to 'ㄥ', '8' to '8', '9' to '6',
-            '.' to '˙', ',' to '\'', '\'' to ',', '!' to '¡', '?' to '¿', '(' to ')', ')' to '(',
-            '[' to ']', ']' to '[', '{' to '}', '}' to '{', '<' to '>', '>' to '<', '&' to '⅋',
-            '_' to '‾', ';' to '؛'
-        )
-    }
-
-    private fun upsideDown(s: String): String {
-        val sb = StringBuilder()
-        for (c in s) sb.append(flipMap[c] ?: c)
-        return sb.reverse().toString()
-    }
-
-    private fun backwards(s: String): String = StringBuilder(s).reverse().toString()
-
     private fun pigWord(w: String): String {
         val vowels = "aeiouAEIOU"
         if (w.isEmpty()) return w
@@ -282,22 +773,7 @@ class ChatEncoder : Plugin() {
         return w.substring(k) + w.substring(0, k) + "ay"
     }
 
-    private fun pigLatin(s: String): String {
-        val out = StringBuilder()
-        var i = 0
-        while (i < s.length) {
-            if (s[i].isLetter()) {
-                var j = i
-                while (j < s.length && (s[j].isLetter() || s[j] == '\'')) j++
-                out.append(pigWord(s.substring(i, j)))
-                i = j
-            } else {
-                out.append(s[i])
-                i++
-            }
-        }
-        return out.toString()
-    }
+    private fun pigLatin(s: String): String = mapWords(s) { pigWord(it) }
 
     private val nato = listOf(
         "Alfa", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India", "Juliett",
@@ -318,73 +794,68 @@ class ChatEncoder : Plugin() {
         return parts.joinToString(" ")
     }
 
-    private fun zalgo(s: String): String {
-        val sb = StringBuilder()
-        for (ch in s) {
-            sb.append(ch)
-            if (ch.isLetterOrDigit()) {
-                val n = 1 + rnd.nextInt(3)
-                for (k in 0 until n) sb.append((0x0300 + rnd.nextInt(0x70)).toChar())
-            }
-        }
-        return sb.toString()
-    }
-
-    private fun fullwidth(s: String): String {
-        val sb = StringBuilder()
-        for (ch in s) {
-            val code = ch.code
-            if (code in 0x21..0x7E) sb.append((code + 0xFEE0).toChar())
-            else if (ch == ' ') sb.append('\u3000')
-            else sb.append(ch)
-        }
-        return sb.toString()
-    }
-
-    private val runeLetters = "ᚨᛒᚲᛞᛖᚠᚷᚺᛁᛃᚲᛚᛗᚾᛟᛈᚲᚱᛊᛏᚢᚡᚹᚲᛃᛉ"
-
-    private fun runes(s: String): String {
-        val sb = StringBuilder()
-        for (ch in s) {
-            val l = ch.lowercaseChar()
-            val idx = l - 'a'
-            if (l in 'a'..'z' && idx < runeLetters.length) sb.append(runeLetters[idx]) else sb.append(ch)
-        }
-        return sb.toString()
-    }
-
-    private fun circled(s: String): String {
-        val sb = StringBuilder()
-        for (ch in s) {
-            if (ch in 'a'..'z') sb.append((0x24D0 + (ch - 'a')).toChar())
-            else if (ch in 'A'..'Z') sb.append((0x24B6 + (ch - 'A')).toChar())
-            else if (ch in '1'..'9') sb.append((0x2460 + (ch - '1')).toChar())
-            else if (ch == '0') sb.append('\u24EA')
-            else sb.append(ch)
-        }
-        return sb.toString()
-    }
-
+    // ---------- the list ----------
     private val encs: List<Enc> by lazy {
         listOf(
-            Enc("braille", "Braille") { braille(it) },
-            Enc("morse", "Morse code") { morseEnc(it) },
-            Enc("binary", "Binary") { binaryEnc(it) },
-            Enc("hex", "Hexadecimal") { hexEnc(it) },
-            Enc("octal", "Octal") { octalEnc(it) },
-            Enc("decimal", "Decimal codes") { decimalEnc(it) },
-            Enc("base64", "Base64") { b64Enc(it) },
-            Enc("rot13", "ROT13") { rot13(it) },
-            Enc("atbash", "Atbash cipher") { atbash(it) },
-            Enc("leet", "1337 speak") { leet(it) },
-            Enc("upside", "Upside down") { upsideDown(it) },
-            Enc("backwards", "Backwards") { backwards(it) },
-            Enc("piglatin", "Pig Latin") { pigLatin(it) },
-            Enc("nato", "NATO alphabet") { natoEnc(it) },
-            Enc("zalgo", "Zalgo (cursed)") { zalgo(it) },
-            Enc("fullwidth", "Fullwidth") { fullwidth(it) },
-            Enc("runes", "Runes") { runes(it) },
-            Enc("circled", "Circled letters") { circled(it) }
+            Enc("gothic", "Gothic", gFonts) { mathAlpha(it, 0x1D56C, 0x1D586, -1, null) },
+            Enc("script", "Cursive script", gFonts) { mathAlpha(it, 0x1D4D0, 0x1D4EA, -1, null) },
+            Enc("double", "Double-struck", gFonts) { mathAlpha(it, 0x1D538, 0x1D552, 0x1D7D8, doubleHoles) },
+            Enc("mono", "Monospace", gFonts) { mathAlpha(it, 0x1D670, 0x1D68A, 0x1D7F6, null) },
+            Enc("boldsans", "Bold sans", gFonts) { mathAlpha(it, 0x1D5D4, 0x1D5EE, 0x1D7EC, null) },
+            Enc("bolditalic", "Bold italic", gFonts) { mathAlpha(it, 0x1D468, 0x1D482, -1, null) },
+            Enc("smallcaps", "Small caps", gFonts) { mapChars(it, smallCapsMap) },
+            Enc("tiny", "Tiny superscript", gFonts) { mapChars(it, tinyMap) },
+            Enc("bubbles", "Bubble letters", gFonts) { circled(it) },
+            Enc("boxed", "Boxed letters", gFonts) { boxed(it) },
+            Enc("paren", "Parenthesized", gFonts) { parenthesized(it) },
+            Enc("strike", "Strikethrough", gFonts) { combining(it, '\u0336') },
+            Enc("underline", "Underlined", gFonts) { combining(it, '\u0332') },
+            Enc("fullwidth", "Fullwidth", gFonts) { fullwidth(it) },
+            Enc("upside", "Upside down", gFonts) { upsideDown(it) },
+            Enc("backwards", "Backwards", gFonts) { backwards(it) },
+            Enc("zalgo", "Zalgo (cursed)", gFonts) { zalgo(it) },
+            Enc("spaced", "Spaced out", gFonts) { spaced(it) },
+            Enc("anime", "Anime katakana", gFonts) { mapChars(it, animeMap) },
+            Enc("chunky", "Chunky", gFonts) { mapChars(it, chunkyMap) },
+            Enc("currency", "Currency", gFonts) { mapChars(it, currencyMap) },
+
+            Enc("uwu", "UwU speak", gSpeak) { uwu(it) },
+            Enc("pirate", "Pirate", gSpeak) { pirate(it) },
+            Enc("shakespeare", "Shakespeare", gSpeak) { shakespeare(it) },
+            Enc("mocking", "mOcKiNg", gSpeak) { mocking(it) },
+            Enc("doge", "Doge", gSpeak) { doge(it) },
+            Enc("robot", "Robot", gSpeak) { robot(it) },
+            Enc("cat", "Cat", gSpeak) { cat(it) },
+            Enc("dog", "Dog", gSpeak) { dog(it) },
+            Enc("caveman", "Caveman", gSpeak) { caveman(it) },
+            Enc("shout", "SHOUTING", gSpeak) { shout(it) },
+            Enc("whisper", "Whisper", gSpeak) { whisper(it) },
+            Enc("drunk", "Drunk", gSpeak) { drunk(it) },
+
+            Enc("emojify", "Emojify (words become emoji)", gFun) { emojify(it) },
+            Enc("clap", "Clap 👏 back", gFun) { clap(it) },
+            Enc("sparkle", "Sparkle", gFun) { sparkle(it) },
+            Enc("kawaii", "Kawaii", gFun) { kawaii(it) },
+            Enc("hearts", "Hearts", gFun) { hearts(it) },
+            Enc("storm", "Emoji storm", gFun) { storm(it) },
+            Enc("tiles", "Letter tiles", gFun) { tiles(it) },
+            Enc("stutter", "Stutter", gFun) { stutter(it) },
+            Enc("banner", "Block banner (big letters)", gFun, "big pixel letters in a code block") { banner(it) },
+
+            Enc("braille", "Braille", gScripts) { braille(it) },
+            Enc("runes", "Runes", gScripts) { runes(it) },
+
+            Enc("morse", "Morse code", gCodes) { morseEnc(it) },
+            Enc("binary", "Binary", gCodes) { binaryEnc(it) },
+            Enc("hex", "Hexadecimal", gCodes) { hexEnc(it) },
+            Enc("octal", "Octal", gCodes) { octalEnc(it) },
+            Enc("decimal", "Decimal codes", gCodes) { decimalEnc(it) },
+            Enc("base64", "Base64", gCodes) { b64Enc(it) },
+            Enc("rot13", "ROT13", gCodes) { rot13(it) },
+            Enc("atbash", "Atbash cipher", gCodes) { atbash(it) },
+            Enc("leet", "1337 speak", gCodes) { leet(it) },
+            Enc("piglatin", "Pig Latin", gCodes) { pigLatin(it) },
+            Enc("nato", "NATO alphabet", gCodes) { natoEnc(it) }
         )
     }
 
@@ -441,7 +912,7 @@ class ChatEncoder : Plugin() {
     // returns the encoded text, or null when nothing should change
     private fun produce(text: String): String? {
         if (text.isBlank()) return null
-        if (sent.containsKey(text)) return null
+        if (sentNorm.containsKey(norm(text))) return null
         val m = mode()
         var out: String? = null
         var used = ""
@@ -470,18 +941,19 @@ class ChatEncoder : Plugin() {
                 }
             }
             if (out == null) {
-                val b = encs[0]
+                val b = encs.first { it.id == "braille" }
                 out = encodeText(text, b.fn)
                 used = b.name
             }
         }
         var res: String = out ?: return null
         if (res.length > limit) {
-            res = res.substring(0, limit - 1) + "…"
+            res = clip(res, limit - 1)
             toastUi("Too long for $used, cut at $limit characters")
         }
         if (res == text) return null
         sent[res] = text
+        sentNorm[norm(res)] = text
         saveSent()
         lastNote = "encoded with $used"
         return res
@@ -494,7 +966,9 @@ class ChatEncoder : Plugin() {
             val keys = o.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
-                sent[k] = o.getString(k)
+                val v = o.getString(k)
+                sent[k] = v
+                sentNorm[norm(k)] = v
             }
         } catch (e: Throwable) {
             Log.e("ChatEncoder", "load history failed", e)
@@ -504,8 +978,9 @@ class ChatEncoder : Plugin() {
     private fun dropOldest() {
         val iter = sent.keys.iterator()
         if (iter.hasNext()) {
-            iter.next()
+            val k = iter.next()
             iter.remove()
+            sentNorm.remove(norm(k))
         }
     }
 
@@ -620,25 +1095,59 @@ class ChatEncoder : Plugin() {
         }
     }
 
-    private fun hookRender() {
-        val m = WidgetChatListAdapterItemMessage::class.java.declaredMethods
-            .firstOrNull { it.name == "processMessageText" } ?: return
-        patcher.patch(m, Hook { param ->
-            try {
-                val tv = param.args.firstOrNull { it is TextView } as? TextView ?: return@Hook
-                val entry = param.args.firstOrNull { it is MessageEntry } as? MessageEntry ?: return@Hook
-                trackChat(tv)
-                if (!showEnglish()) return@Hook
-                val content = call(entry.message, "getContent") as? String ?: return@Hook
-                val orig = sent[content] ?: return@Hook
-                if (myId == null) myId = call(call(StoreStream.getUsers(), "getMe"), "getId") as? Long
-                if (entry.message.author.id != myId) return@Hook
-                tv.text = orig
-            } catch (e: Throwable) {
-                Log.e("ChatEncoder", "render hook failed", e)
+    private fun applyEnglish(tv: TextView, entry: MessageEntry) {
+        renderCalls++
+        if (!showEnglish()) return
+        if (sentNorm.isEmpty()) return
+        val candidates = ArrayList<String>()
+        val c1 = call(entry.message, "getContent") as? String
+        if (c1 != null) candidates.add(c1)
+        val c2 = fld(entry.message, "content") as? String
+        if (c2 != null) candidates.add(c2)
+        candidates.add(tv.text.toString())
+        for (c in candidates) {
+            val orig = sentNorm[norm(c)]
+            if (orig != null) {
+                if (tv.text.toString() != orig) tv.text = orig
+                renderHits++
+                return
             }
-        })
-        hookRenderOk = true
+        }
+    }
+
+    private fun hookRender() {
+        var n = 0
+        for (m in WidgetChatListAdapterItemMessage::class.java.declaredMethods) {
+            if (m.name != "processMessageText") continue
+            patcher.patch(m, Hook { param ->
+                try {
+                    val tv = param.args.firstOrNull { it is TextView } as? TextView ?: return@Hook
+                    val entry = param.args.firstOrNull { it is MessageEntry } as? MessageEntry ?: return@Hook
+                    trackChat(tv)
+                    applyEnglish(tv, entry)
+                } catch (e: Throwable) {
+                    Log.e("ChatEncoder", "render hook failed", e)
+                }
+            })
+            n++
+        }
+        hookRenderN = n
+
+        patcher.after<WidgetChatListAdapterItemMessage>(
+            "onConfigure", Int::class.java, ChatListEntry::class.java
+        ) { param ->
+            try {
+                val entry = param.args[1] as? MessageEntry ?: return@after
+                val root = (param.thisObject as RecyclerView.ViewHolder).itemView
+                trackChat(root)
+                val tv = root.findViewById<TextView>(Utils.getResId("chat_list_adapter_item_text", "id"))
+                    ?: return@after
+                if (tv.visibility == View.VISIBLE) applyEnglish(tv, entry)
+            } catch (e: Throwable) {
+                Log.e("ChatEncoder", "configure hook failed", e)
+            }
+        }
+        hookConfigureOk = true
     }
 
     // ---------- the header button ----------
@@ -830,7 +1339,7 @@ class ChatEncoder : Plugin() {
                 fillMenu(ctx, box, dlg)
             }
         )
-        box.addView(header(ctx, "LANGUAGE"))
+        box.addView(header(ctx, "RANDOM"))
         box.addView(
             row(ctx, "🎲  Random", "A different one every message", mode() == "random", cText) {
                 settings.setString("mode", "random")
@@ -838,15 +1347,19 @@ class ChatEncoder : Plugin() {
                 dlg.dismiss()
             }
         )
-        for (e in encs) {
-            val prev = try { encodeText("hello world", e.fn).take(40) } catch (x: Throwable) { "" }
-            box.addView(
-                row(ctx, e.name, prev, mode() == e.id, cText) {
-                    settings.setString("mode", e.id)
-                    Toast.makeText(ctx, "Encoding with ${e.name}", Toast.LENGTH_SHORT).show()
-                    dlg.dismiss()
-                }
-            )
+        for (g in groups) {
+            box.addView(header(ctx, g))
+            for (e in encs) {
+                if (e.group != g) continue
+                val prev = e.prev ?: try { clip(encodeText("hello world", e.fn), 40) } catch (x: Throwable) { "" }
+                box.addView(
+                    row(ctx, e.name, prev, mode() == e.id, cText) {
+                        settings.setString("mode", e.id)
+                        Toast.makeText(ctx, "Encoding with ${e.name}", Toast.LENGTH_SHORT).show()
+                        dlg.dismiss()
+                    }
+                )
+            }
         }
     }
 
@@ -949,7 +1462,9 @@ class ChatEncoder : Plugin() {
         sb.append("My messages show as: ").append(if (showEnglish()) "English" else "as sent").append('\n')
         sb.append("Send hook, layer 1 (message content): ").append(hookL1).append(" patched\n")
         sb.append("Send hook, layer 2 (REST params): ").append(hookL2).append(" patched\n")
-        sb.append("Display hook: ").append(if (hookRenderOk) "installed" else "NOT installed").append('\n')
+        sb.append("Display hooks: ").append(hookRenderN).append(" text hooks, configure hook ")
+            .append(if (hookConfigureOk) "installed" else "NOT installed").append('\n')
+        sb.append("Display: ran ").append(renderCalls).append(" times, swapped ").append(renderHits).append(" messages\n")
         sb.append("Header button: ").append(lastToolbar).append('\n')
         sb.append("Remembered messages: ").append(sent.size).append('\n')
         sb.append("Last send: ").append(lastNote)
@@ -1020,7 +1535,7 @@ class ChatEncoder : Plugin() {
             "enc", "Chat Encoder: turn on/off, pick the language, show English or as sent",
             listOf(
                 Utils.createCommandOption(ApplicationCommandType.BOOLEAN, "on", "Turn encoding on or off"),
-                Utils.createCommandOption(ApplicationCommandType.STRING, "mode", "random, braille, morse, binary, hex, base64, rot13 ..."),
+                Utils.createCommandOption(ApplicationCommandType.STRING, "mode", "random, uwu, pirate, gothic, emojify, banner, braille, morse ..."),
                 Utils.createCommandOption(ApplicationCommandType.BOOLEAN, "english", "True: my messages show as English. False: as sent")
             )
         ) { ctx ->

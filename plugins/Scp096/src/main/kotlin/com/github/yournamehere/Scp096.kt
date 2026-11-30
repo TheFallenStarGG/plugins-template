@@ -207,6 +207,7 @@ class Scp096 : Plugin() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var app: Application? = null
     private var hooked = 0
+    private var resumeHooked = false
     private var lastNote = "nothing received yet"
     private var lastFire = 0L
     private var currentActivity: Activity? = null
@@ -219,17 +220,7 @@ class Scp096 : Plugin() {
 
     private val lifecycle = object : Application.ActivityLifecycleCallbacks {
         override fun onActivityResumed(activity: Activity) {
-            currentActivity = activity
-            if (queuedFlag) {
-                queuedFlag = false
-                val u = queuedUrl
-                if (System.currentTimeMillis() - queuedAt < 300000L) {
-                    mainHandler.postDelayed({
-                        val a = currentActivity
-                        if (a != null && active == null) play(a, u)
-                    }, 800)
-                }
-            }
+            onResumed(activity)
         }
 
         override fun onActivityPaused(activity: Activity) {
@@ -243,6 +234,20 @@ class Scp096 : Plugin() {
         override fun onActivityStopped(activity: Activity) {}
         override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
         override fun onActivityDestroyed(activity: Activity) {}
+    }
+
+    private fun onResumed(activity: Activity) {
+        currentActivity = activity
+        if (queuedFlag) {
+            queuedFlag = false
+            val u = queuedUrl
+            if (System.currentTimeMillis() - queuedAt < 300000L) {
+                mainHandler.postDelayed({
+                    val a = activityNow()
+                    if (a != null && active == null) play(a, u)
+                }, 800)
+            }
+        }
     }
 
     // ---------- helpers ----------
@@ -288,9 +293,39 @@ class Scp096 : Plugin() {
         null
     }
 
+    /** Asks Android itself which of our activities is currently on screen. */
+    private fun threadActivity(): Activity? {
+        return try {
+            val at = Class.forName("android.app.ActivityThread")
+            val cur = at.getMethod("currentActivityThread").invoke(null)
+            val f = at.getDeclaredField("mActivities")
+            f.isAccessible = true
+            val map = f.get(cur) as? Map<*, *> ?: return null
+            for (rec in map.values) {
+                if (rec == null) continue
+                val rc = rec.javaClass
+                val pf = rc.getDeclaredField("paused")
+                pf.isAccessible = true
+                if (!pf.getBoolean(rec)) {
+                    val af = rc.getDeclaredField("activity")
+                    af.isAccessible = true
+                    return af.get(rec) as? Activity
+                }
+            }
+            null
+        } catch (e: Throwable) {
+            null
+        }
+    }
+
     private fun activityNow(): Activity? {
         val a = currentActivity
         if (a != null) return a
+        val t = threadActivity()
+        if (t != null) {
+            currentActivity = t
+            return t
+        }
         return if (appInForeground()) reflectAppActivity() else null
     }
 
@@ -471,7 +506,7 @@ class Scp096 : Plugin() {
                     queuedFlag = true
                     queuedUrl = custom
                     queuedAt = System.currentTimeMillis()
-                    lastNote = "queued until the app is open"
+                    lastNote = "queued: no screen found, will play when the app is opened"
                 } else {
                     play(act, custom)
                 }
@@ -481,43 +516,53 @@ class Scp096 : Plugin() {
 
     // ---------- the scare ----------
     private fun play(act: Activity, url: String?) {
-        val decor = act.window.decorView as? ViewGroup ?: return
-        val dm = act.resources.displayMetrics
-        val root = FrameLayout(act)
-        root.elevation = 200f * dm.density
-        val ov = Overlay(act, root)
+        try {
+            val decor = act.window.decorView as? ViewGroup
+            if (decor == null) {
+                lastNote = "play failed: no decor view"
+                return
+            }
+            val dm = act.resources.displayMetrics
+            val root = FrameLayout(act)
+            root.elevation = 200f * dm.density
+            val ov = Overlay(act, root)
 
-        val vig = View(act)
-        val gd = GradientDrawable()
-        gd.setGradientType(GradientDrawable.RADIAL_GRADIENT)
-        gd.setGradientCenter(0.5f, 0.5f)
-        gd.setGradientRadius(maxOf(dm.widthPixels, dm.heightPixels) * 0.75f)
-        gd.setColors(
-            intArrayOf(
-                Color.argb(0, 150, 0, 0),
-                Color.argb(60, 150, 0, 0),
-                Color.argb(230, 130, 0, 0)
+            val vig = View(act)
+            val gd = GradientDrawable()
+            gd.setGradientType(GradientDrawable.RADIAL_GRADIENT)
+            gd.setGradientCenter(0.5f, 0.5f)
+            gd.setGradientRadius(maxOf(dm.widthPixels, dm.heightPixels) * 0.75f)
+            gd.setColors(
+                intArrayOf(
+                    Color.argb(0, 150, 0, 0),
+                    Color.argb(60, 150, 0, 0),
+                    Color.argb(230, 130, 0, 0)
+                )
             )
-        )
-        vig.background = gd
-        vig.alpha = 0f
+            vig.background = gd
+            vig.alpha = 0f
 
-        val flash = View(act)
-        flash.setBackgroundColor(Color.argb(255, 200, 0, 0))
-        flash.alpha = 0f
+            val flash = View(act)
+            flash.setBackgroundColor(Color.argb(255, 200, 0, 0))
+            flash.alpha = 0f
 
-        root.addView(vig, FrameLayout.LayoutParams(-1, -1))
-        root.addView(flash, FrameLayout.LayoutParams(-1, -1))
-        ov.vignette = vig
-        ov.flash = flash
+            root.addView(vig, FrameLayout.LayoutParams(-1, -1))
+            root.addView(flash, FrameLayout.LayoutParams(-1, -1))
+            ov.vignette = vig
+            ov.flash = flash
 
-        decor.addView(root, FrameLayout.LayoutParams(-1, -1))
-        active = ov
-        lastFire = System.currentTimeMillis()
-        lastNote = "playing " + (url ?: "built-in SCP-096")
+            decor.addView(root, FrameLayout.LayoutParams(-1, -1))
+            active = ov
+            lastFire = System.currentTimeMillis()
+            lastNote = "playing " + (url ?: "built-in SCP-096") + " on " + act.javaClass.simpleName
 
-        if (url == null) startDrawn(ov) else if (isVideoExt(url)) startVideo(ov, url) else startImage(ov, url)
-        mainHandler.postDelayed({ if (!ov.started) dismiss(ov) }, 12000)
+            if (url == null) startDrawn(ov) else if (isVideoExt(url)) startVideo(ov, url) else startImage(ov, url)
+            mainHandler.postDelayed({ if (!ov.started) dismiss(ov) }, 12000)
+        } catch (e: Throwable) {
+            lastNote = "play failed: ${e.javaClass.simpleName} ${e.message}"
+            Log.e(tag, "play failed", e)
+            active?.let { dismiss(it) }
+        }
     }
 
     private fun startDrawn(ov: Overlay) {
@@ -583,6 +628,7 @@ class Scp096 : Plugin() {
                 mainHandler.post {
                     if (!ov.dead) {
                         if (d == null || d.intrinsicWidth <= 0 || d.intrinsicHeight <= 0) {
+                            lastNote = "custom image failed to load"
                             dismiss(ov)
                         } else {
                             val iv = ImageView(ov.activity)
@@ -886,13 +932,40 @@ class Scp096 : Plugin() {
         hooked = n
     }
 
+    /** Hooks Discord's own onResume so we always know which screen is showing. */
+    private fun hookResume() {
+        try {
+            var c: Class<*>? = Class.forName("com.discord.app.AppActivity")
+            while (c != null) {
+                val m = try { c.getDeclaredMethod("onResume") } catch (e: NoSuchMethodException) { null }
+                if (m != null) {
+                    patcher.patch(m, Hook { param ->
+                        val a = param.thisObject as? Activity
+                        if (a != null) onResumed(a)
+                    })
+                    resumeHooked = true
+                    return
+                }
+                c = c.superclass
+            }
+        } catch (e: Throwable) {
+            Log.e(tag, "resume hook failed", e)
+        }
+    }
+
     private fun registerCommands() {
         commands.registerCommand(
             "scp096", "Test: make SCP-096 come at you right now",
             listOf(Utils.createCommandOption(ApplicationCommandType.STRING, "image", "Optional: try a custom picture (direct .png/.gif/.mp4 link)"))
         ) { ctx ->
-            fire(true, ctx.getString("image"))
-            CommandsAPI.CommandResult("Don't look at his face...", null, false)
+            val act = activityNow()
+            if (act == null) {
+                lastNote = "test: no screen found"
+                CommandsAPI.CommandResult("I can't find the Discord screen to draw on. Run /scpstatus and send me the Last event line.", null, false)
+            } else {
+                fire(true, ctx.getString("image"))
+                CommandsAPI.CommandResult("Don't look at his face...", null, false)
+            }
         }
 
         commands.registerCommand("scpstop", "Make SCP-096 go away right now", emptyList()) { _ ->
@@ -903,13 +976,14 @@ class Scp096 : Plugin() {
         commands.registerCommand("scpstatus", "Show what the SCP-096 plugin is doing", emptyList()) { _ ->
             CommandsAPI.CommandResult(
                 "Message hooks installed: $hooked\n" +
+                    "Resume hook installed: $resumeHooked\n" +
+                    "Screen found: ${activityNow()?.javaClass?.simpleName ?: "NO"}\n" +
                     "Mode: ${settings.getString("mode", "all")}\n" +
                     "Keyword: ${settings.getString("keyword", "").ifBlank { "(none)" }}\n" +
                     "Custom image: ${settings.getString("image", "").ifBlank { "(none, using the drawn SCP-096)" }}\n" +
                     "Buildup: ${buildupSec()}s, cooldown: ${cooldownSec()}s\n" +
                     "Own gifs trigger it: ${settings.getString("own", "0") == "1"}\n" +
                     "Vibrate: ${settings.getString("vibrate", "1") == "1"}, sound: ${settings.getString("sound", "0") == "1"}\n" +
-                    "Activity known: ${activityNow() != null}\n" +
                     "Running now: ${active != null}\n" +
                     "Last event: $lastNote",
                 null, false
@@ -964,6 +1038,8 @@ class Scp096 : Plugin() {
     override fun start(context: Context) {
         app = context.applicationContext as? Application
         try { app?.registerActivityLifecycleCallbacks(lifecycle) } catch (e: Throwable) { Log.e(tag, "lifecycle failed", e) }
+        try { currentActivity = threadActivity() } catch (e: Throwable) { Log.e(tag, "activity lookup failed", e) }
+        try { hookResume() } catch (e: Throwable) { Log.e(tag, "resume hook failed", e) }
         try { hookMessages() } catch (e: Throwable) { Log.e(tag, "hook failed", e) }
         try { registerCommands() } catch (e: Throwable) { Log.e(tag, "commands failed", e) }
     }
